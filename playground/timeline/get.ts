@@ -11,15 +11,13 @@
  * Run: npx tsx playground/timeline/get.ts
  * Run: NEON_TENANT_ID=<id> NEON_TIMELINE_ID=<id> npx tsx playground/timeline/get.ts
  */
+/// <reference types="node" />
 import { getSdk } from "../shared/sdk.js";
 import {
   getFirstTenantWithTimelines,
   getTenantOrFail,
 } from "../shared/tenant-helper.js";
-import {
-  getFirstTimeline,
-  getTimelineOrFail,
-} from "../shared/timeline-helper.js";
+import { getFirstTimeline } from "../shared/timeline-helper.js";
 
 async function main() {
   console.log("=== Timeline Get ===\n");
