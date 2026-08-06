@@ -1,5 +1,7 @@
 import "dotenv/config";
 
+import { ConfigurationError } from "./errors/index.js";
+
 // ---------------------------------------------------------------------------
 // Interfaces
 // ---------------------------------------------------------------------------
@@ -40,7 +42,7 @@ export interface SDKConfig {
 function requireEnv(key: string): string {
   const value = process.env[key];
   if (value === undefined || value.trim() === "") {
-    throw new Error(
+    throw new ConfigurationError(
       `Missing required environment variable: "${key}". ` +
         `Please set it in your environment or .env file.`
     );
@@ -52,7 +54,7 @@ function requireEnvInt(key: string): number {
   const raw = requireEnv(key);
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new Error(
+    throw new ConfigurationError(
       `Environment variable "${key}" must be a positive integer, got: "${raw}".`
     );
   }
@@ -64,7 +66,7 @@ function requireEnvBool(key: string): boolean {
   const lower = raw.toLowerCase();
   if (lower === "true") return true;
   if (lower === "false") return false;
-  throw new Error(
+  throw new ConfigurationError(
     `Environment variable "${key}" must be "true" or "false", got: "${raw}".`
   );
 }
