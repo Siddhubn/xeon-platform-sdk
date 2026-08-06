@@ -15,6 +15,8 @@ import type {
 import type {
   TimelineId,
   TimelineInfo,
+  TimelineCreateRequest,
+  TimelineCreateResponseStorcon,
   TenantTimelineDescribeResponse,
 } from "../types/timeline.js";
 
@@ -210,5 +212,45 @@ export class StorageControllerClient {
     return this.fetch<TenantTimelineDescribeResponse>(
       `/control/v1/tenant/${tenantId}/timeline/${timelineId}`
     );
+  }
+
+  /**
+   * Creates a new timeline for a tenant.
+   *
+   * Calls: POST /v1/tenant/:tenant_id/timeline  (returns 201 Created)
+   *
+   * The request body is a TimelineCreateRequest with a flattened mode field
+   * (serde untagged). The three modes are:
+   *   Branch    — branch an existing timeline at an optional ancestor LSN
+   *   Bootstrap — create a root timeline (empty database)
+   *   ImportPgdata — import Postgres data from S3
+   *
+   * Returns TimelineCreateResponseStorcon which flattens TimelineInfo and
+   * adds an optional safekeepers field.
+   */
+  async createTimeline(
+    tenantId: TenantId,
+    request: TimelineCreateRequest
+  ): Promise<TimelineCreateResponseStorcon> {
+    return this.post<TimelineCreateResponseStorcon>(
+      `/v1/tenant/${tenantId}/timeline`,
+      request
+    );
+  }
+
+  /**
+   * Deletes a timeline. Irreversible.
+   *
+   * Calls: DELETE /v1/tenant/:tenant_id/timeline/:timeline_id
+   *
+   * The Storage Controller waits until the deletion is acknowledged by all
+   * shards before returning 200. In-progress deletions may return 202 or 409,
+   * which the client handles by retrying internally.
+   */
+  async deleteTimeline(
+    tenantId: TenantId,
+    timelineId: TimelineId
+  ): Promise<void> {
+    return this.del(`/v1/tenant/${tenantId}/timeline/${timelineId}`);
   }
 }

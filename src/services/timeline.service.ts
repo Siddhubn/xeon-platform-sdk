@@ -3,6 +3,8 @@ import type { TenantId } from "../types/tenant.js";
 import type {
   TimelineId,
   TimelineInfo,
+  TimelineCreateRequest,
+  TimelineCreateResponseStorcon,
   TenantTimelineDescribeResponse,
 } from "../types/timeline.js";
 
@@ -10,29 +12,23 @@ import type {
  * Service layer for timeline operations.
  *
  * Responsibility: orchestration, not transport.
- * Expresses timeline queries in domain terms without any knowledge of HTTP,
+ * Expresses timeline operations in domain terms without any knowledge of HTTP,
  * Axios, URLs, or environment variables.
  *
  * The StorageControllerClient is injected at construction time, keeping this
  * class transport-independent and substitutable in tests.
  *
  * Method overview:
- *   list() → TimelineInfo[]                 pageserver passthrough (shard-zero view)
- *   get()  → TenantTimelineDescribeResponse Storage Controller cross-shard view
+ *   list()   → TimelineInfo[]                 pageserver passthrough (shard-zero view)
+ *   get()    → TenantTimelineDescribeResponse Storage Controller cross-shard view
+ *   create() → TimelineCreateResponseStorcon  POST /v1/tenant/:id/timeline
+ *   delete() → void                           DELETE /v1/tenant/:id/timeline/:id
  *
  * Endpoint mapping:
- *   list() uses GET /v1/tenant/:id/timeline
- *     Proxied to shard-zero pageserver via Virtual Pageserver wildcard route.
- *     The Storage Controller does not have its own timeline list endpoint.
- *
- *   get() uses GET /control/v1/tenant/:id/timeline/:timeline_id
- *     Queries every shard's attached pageserver in parallel.
- *     Returns TenantTimelineDescribeResponse with one TimelineInfo per shard
- *     plus the minimum image_consistent_lsn across all shards.
- *
- * This difference is intentional and mirrors the Storage Controller
- * architecture: listing is a single-pageserver operation, while getting a
- * full timeline description is a cross-shard aggregation.
+ *   list()   uses GET    /v1/tenant/:id/timeline                 (pageserver passthrough)
+ *   get()    uses GET    /control/v1/tenant/:id/timeline/:id     (cross-shard describe)
+ *   create() uses POST   /v1/tenant/:id/timeline
+ *   delete() uses DELETE /v1/tenant/:id/timeline/:id
  */
 export class TimelineService {
   constructor(private readonly storageController: StorageControllerClient) {}
@@ -65,5 +61,40 @@ export class TimelineService {
     timelineId: TimelineId
   ): Promise<TenantTimelineDescribeResponse> {
     return this.storageController.getTimeline(tenantId, timelineId);
+  }
+
+  /**
+   * Creates a new timeline for a tenant.
+   *
+   * Calls POST /v1/tenant/:tenantId/timeline (returns 201 Created).
+   *
+   * The request uses a flattened union mode (serde untagged). Use one of:
+   *   TimelineCreateRequestBranch    — branch from an existing timeline
+   *   TimelineCreateRequestBootstrap — new root timeline (empty database)
+   *   TimelineCreateRequestImport    — import from S3 pgdata
+   *
+   * @param tenantId - The 32-character hex tenant identifier.
+   * @param request  - TimelineCreateRequest (one of the three mode variants).
+   *
+   * @returns TimelineCreateResponseStorcon — flattened TimelineInfo plus
+   *          optional safekeeper assignment.
+   */
+  async create(
+    tenantId: TenantId,
+    request: TimelineCreateRequest
+  ): Promise<TimelineCreateResponseStorcon> {
+    return this.storageController.createTimeline(tenantId, request);
+  }
+
+  /**
+   * Deletes a timeline. Irreversible.
+   *
+   * Calls DELETE /v1/tenant/:tenantId/timeline/:timelineId.
+   *
+   * @param tenantId   - The 32-character hex tenant identifier.
+   * @param timelineId - The 32-character hex timeline identifier.
+   */
+  async delete(tenantId: TenantId, timelineId: TimelineId): Promise<void> {
+    return this.storageController.deleteTimeline(tenantId, timelineId);
   }
 }

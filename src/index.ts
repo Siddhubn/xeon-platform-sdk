@@ -56,6 +56,15 @@ function buildStorageControllerClient(): StorageControllerClient {
  *   // Timelines (cross-shard describe — GET /control/v1/tenant/:id/timeline/:id)
  *   const timeline  = await sdk.timelines.get("abc123...", "def456...");
  *
+ *   // Timelines (create — POST /v1/tenant/:id/timeline)
+ *   const created = await sdk.timelines.create("abc123...", {
+ *     new_timeline_id: "def456...",
+ *     pg_version: 16,
+ *   });
+ *
+ *   // Timelines (delete — DELETE /v1/tenant/:id/timeline/:id)
+ *   await sdk.timelines.delete("abc123...", "def456...");
+ *
  * Extension point: adding a new Neon component follows three steps:
  *   1. Create `src/clients/<name>.client.ts` + a `build<Name>Client()` builder.
  *   2. Create `src/services/<name>.service.ts`.
@@ -138,5 +147,12 @@ export type {
   Lsn,
   OffloadedTimelineInfo,
   TimelinesInfoAndOffloaded,
+  TimelineCreateRequest,
+  TimelineCreateRequestBranch,
+  TimelineCreateRequestBootstrap,
+  TimelineCreateRequestImport,
+  TimelineCreateResponseStorcon,
+  SafekeeperInfo,
+  SafekeepersInfo,
   TenantTimelineDescribeResponse,
 } from "./types/timeline.js";
