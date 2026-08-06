@@ -36,12 +36,24 @@ function buildStorageControllerClient(): StorageControllerClient {
  * Usage:
  *   const sdk = new NeonSDK();
  *
- *   // Tenants
+ *   // Tenants (admin list — GET /control/v1/tenant)
  *   const tenants = await sdk.tenants.list();
+ *   const page    = await sdk.tenants.list({ limit: 10, startAfter: "abc..." });
+ *
+ *   // Tenants (live pageserver state — GET /v1/tenant/:id)
  *   const tenant  = await sdk.tenants.get("abc123...");
  *
- *   // Timelines
+ *   // Tenants (admin describe — GET /control/v1/tenant/:id)
+ *   const detail  = await sdk.tenants.describe("abc123...");
+ *
+ *   // Tenants (create / delete — POST|DELETE /v1/tenant)
+ *   const result  = await sdk.tenants.create({ new_tenant_id: "abc123..." });
+ *   await sdk.tenants.delete("abc123...");
+ *
+ *   // Timelines (pageserver passthrough — GET /v1/tenant/:id/timeline)
  *   const timelines = await sdk.timelines.list("abc123...");
+ *
+ *   // Timelines (cross-shard describe — GET /control/v1/tenant/:id/timeline/:id)
  *   const timeline  = await sdk.timelines.get("abc123...", "def456...");
  *
  * Extension point: adding a new Neon component follows three steps:
@@ -110,6 +122,11 @@ export type {
   PlacementPolicy,
   ShardParameters,
   ShardSchedulingPolicy,
+  TenantCreateRequest,
+  TenantCreateResponse,
+  TenantCreateResponseShard,
+  TenantDescribeResponse,
+  TenantDescribeResponseShard,
 } from "./types/tenant.js";
 
 // Timeline types
@@ -121,4 +138,5 @@ export type {
   Lsn,
   OffloadedTimelineInfo,
   TimelinesInfoAndOffloaded,
+  TenantTimelineDescribeResponse,
 } from "./types/timeline.js";
