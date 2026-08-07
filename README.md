@@ -13,7 +13,7 @@ The SDK wraps the Neon Storage Controller API, exposing Tenant CRUD, Timeline CR
 - **Layered architecture** — config → HTTP client → transport client → services → `NeonSDK`
 - **Dependency injection** — every layer is independently testable; no globals, no singletons beyond config
 - **ESM-native** — `"type": "module"`, `NodeNext` resolution, explicit `.js` extensions
-- **Integration tested** — 39 tests against a live Neon cluster, zero mocks
+- **Integration tested** — live Neon cluster tests, zero mocks
 
 ---
 
@@ -167,6 +167,10 @@ The Storage Controller exposes two HTTP surfaces on the same port:
 | `sdk.projects.list()` | (fan-out: `GET /control/v1/tenant` + `GET /v1/tenant/:id/timeline` per tenant) | — | Returns `ProjectSummary[]` |
 | `sdk.projects.get(id)` | (composes tenant describe + timeline list + timeline describe) | — | Returns `Project` |
 | `sdk.projects.delete(id)` | (list timelines → delete each → delete tenant → verify) | — | Returns `void` |
+| `sdk.projects.createBranch(r)` | `POST /v1/tenant/:id/timeline` | v1 | Branch mode (`ancestor_timeline_id` set) |
+| `sdk.projects.listBranches(id)` | `GET /v1/tenant/:id/timeline` (client-side filter) | v1 | Excludes root Bootstrap Timeline |
+| `sdk.projects.getBranch(id,tl)` | `GET /v1/tenant/:id/timeline` + `GET /control/v1/tenant/:id/timeline/:tl` | v1 + admin | Shard-zero view + cross-shard describe |
+| `sdk.projects.deleteBranch(id,tl)` | `DELETE /v1/tenant/:id/timeline/:tl` | v1 | Only deletes the specified branch |
 
 ---
 
@@ -307,6 +311,105 @@ await sdk.tenants.get(tenantId);           // throws NotFoundError
 await sdk.tenants.describe(tenantId);      // throws NotFoundError
 ```
 
+### Branches
+
+A **Branch** is a timeline created with a non-null `ancestor_timeline_id` (i.e. `TimelineCreateRequestBranch`). Branches are managed entirely through `sdk.projects` — no new service is added. The root Bootstrap Timeline of a project is always excluded from branch operations.
+
+> **Note on `name`:** The Neon Storage Controller has no name field on timelines. `name` is optional metadata accepted at creation time and returned in the result for the benefit of dashboards and tooling. Callers who need the name to persist across SDK invocations must store it externally.
+
+#### createBranch
+
+```typescript
+const sdk = new NeonSDK();
+
+// Create a branch from the project's root timeline (tip / HEAD)
+const branch = await sdk.projects.createBranch({
+  projectId: "abc123...",
+  ancestorTimelineId: "def456...",        // the timeline to branch from
+});
+
+// branch.projectId          — same project ID
+// branch.branchTimelineId   — new 32-char hex ID
+// branch.ancestorTimelineId — the ancestor (parent) timeline
+// branch.ancestorLsn        — branch point LSN (null = created at HEAD)
+// branch.pgVersion          — inherited from ancestor
+// branch.name               — undefined (not provided)
+// branch.timeline           — TimelineCreateResponseStorcon
+
+// Branch at a specific LSN
+const pointInTime = await sdk.projects.createBranch({
+  projectId: "abc123...",
+  ancestorTimelineId: "def456...",
+  ancestorLsn: "0/1579D58",              // branch at this WAL position
+});
+
+// Branch with an optional name (stored client-side only)
+const named = await sdk.projects.createBranch({
+  projectId: "abc123...",
+  ancestorTimelineId: "def456...",
+  name: "feature/my-experiment",
+});
+console.log(named.name); // "feature/my-experiment"
+```
+
+#### listBranches
+
+```typescript
+// List all branch timelines for a project — root Bootstrap Timeline excluded
+// Internally: GET /v1/tenant/:id/timeline, then filters ancestor_timeline_id !== null
+const branches = await sdk.projects.listBranches("abc123...");
+
+for (const b of branches) {
+  // b.projectId           — project ID
+  // b.branchTimelineId    — this branch's timeline ID
+  // b.ancestorTimelineId  — parent timeline ID
+  // b.ancestorLsn         — branch point LSN (null = created at HEAD)
+  // b.pgVersion           — Postgres major version
+  // b.state               — TimelineState
+  // b.lastRecordLsn       — latest WAL record LSN
+  console.log(b.branchTimelineId, b.ancestorTimelineId);
+}
+
+// Returns [] for a project with no branches (only the root timeline exists)
+```
+
+#### getBranch
+
+```typescript
+// Get full details for a single branch timeline
+// Internally:
+//   1. GET /v1/tenant/:id/timeline            (list + find by ID)
+//   2. GET /control/v1/tenant/:id/timeline/:tl (cross-shard describe)
+const branch = await sdk.projects.getBranch("abc123...", "ghi789...");
+
+// branch.projectId          — project ID
+// branch.branchTimelineId   — this branch's timeline ID
+// branch.ancestorTimelineId — parent timeline ID
+// branch.ancestorLsn        — branch point LSN
+// branch.pgVersion          — Postgres major version
+// branch.timeline           — TimelineInfo (shard-zero view)
+// branch.detail             — TenantTimelineDescribeResponse (cross-shard)
+
+console.log(branch.detail.shards.length);  // shards across the cluster
+
+// Throws NotFoundError if the timeline doesn't exist OR is the root timeline
+```
+
+#### deleteBranch
+
+```typescript
+// Delete a single branch timeline. Irreversible.
+// Only the specified branch is removed — the project, root timeline, and all
+// other branches are completely untouched.
+await sdk.projects.deleteBranch("abc123...", "ghi789...");
+
+// Throws if the timeline is the root Bootstrap Timeline:
+//   Error: Cannot delete branch timeline ...: this is the project's root Bootstrap Timeline.
+//          Use sdk.projects.delete(projectId) to delete the entire project.
+
+// Throws NotFoundError if the branch doesn't exist.
+```
+
 ### Tenants
 
 ```typescript
@@ -394,7 +497,7 @@ neon-platform-sdk/
 │   ├── services/
 │   │   ├── tenant.service.ts                 Tenant CRUD (list, get, describe, create, delete)
 │   │   ├── timeline.service.ts               Timeline CRUD (list, get, create, delete)
-│   │   └── project.service.ts                Project = Tenant + Bootstrap Timeline
+│   │   └── project.service.ts                Project = Tenant + Bootstrap Timeline; Branch management
 │   ├── types/
 │   │   ├── tenant.ts                         Tenant wire-format types (mirrors Rust models)
 │   │   └── timeline.ts                       Timeline wire-format types (mirrors Rust models)
@@ -406,9 +509,10 @@ neon-platform-sdk/
 │   └── models/                               Future: domain model classes
 ├── tests/
 │   ├── helpers.ts                            makeTestContext(), waitForActive(), ID generators
-│   ├── tenant.test.ts                        16 tenant integration tests
-│   ├── timeline.test.ts                      13 timeline integration tests
-│   └── project.test.ts                       Project lifecycle, list, get, delete, mixed cluster tests
+│   ├── tenant.test.ts                        Tenant integration tests
+│   ├── timeline.test.ts                      Timeline integration tests
+│   ├── project.test.ts                       Project lifecycle, list, get, delete, mixed cluster tests
+│   └── branch.test.ts                        Branch create, list, get, delete, lifecycle, safety tests
 ├── playground/
 │   ├── smoke.ts                              Read-only smoke test — no mutations
 │   ├── test.ts                               Entry point (runs smoke.ts)
@@ -416,7 +520,8 @@ neon-platform-sdk/
 │   │   ├── sdk.ts                            getSdk() — shared NeonSDK instance
 │   │   ├── random.ts                         generateTenantId()
 │   │   ├── tenant-helper.ts                  getFirstTenant, createTemporaryTenant, etc.
-│   │   └── timeline-helper.ts                getFirstTimeline, createTemporaryTimeline, etc.
+│   │   ├── timeline-helper.ts                getFirstTimeline, createTemporaryTimeline, etc.
+│   │   └── branch-helper.ts                  getFirstBranch, createTemporaryBranch, etc.
 │   ├── tenant/
 │   │   ├── list.ts                           sdk.tenants.list()
 │   │   ├── get.ts                            sdk.tenants.get()
@@ -430,11 +535,17 @@ neon-platform-sdk/
 │   │   ├── create.ts                         sdk.timelines.create() — Bootstrap timeline
 │   │   ├── delete.ts                         sdk.timelines.delete() — both IDs required
 │   │   └── lifecycle.ts                      create → list → get → delete → verify absence
-│   └── project/
-│       ├── create.ts                         sdk.projects.create()
-│       ├── list.ts                           sdk.projects.list()
-│       ├── get.ts                            sdk.projects.get() — auto-discovers project
-│       └── delete.ts                         sdk.projects.delete() — NEON_PROJECT_ID required
+│   ├── project/
+│   │   ├── create.ts                         sdk.projects.create()
+│   │   ├── list.ts                           sdk.projects.list()
+│   │   ├── get.ts                            sdk.projects.get() — auto-discovers project
+│   │   └── delete.ts                         sdk.projects.delete() — NEON_PROJECT_ID required
+│   └── branch/
+│       ├── create.ts                         sdk.projects.createBranch() — auto-discovers project+ancestor
+│       ├── list.ts                           sdk.projects.listBranches() — auto-discovers project
+│       ├── get.ts                            sdk.projects.getBranch() — auto-discovers project+branch
+│       ├── delete.ts                         sdk.projects.deleteBranch() — NEON_PROJECT_ID + NEON_BRANCH_ID
+│       └── lifecycle.ts                      create → list → get → delete → verify absence + root intact
 ├── .env.example                              Required environment variables
 ├── vitest.config.ts                          Vitest configuration (integration tests)
 ├── tsconfig.json
@@ -490,6 +601,26 @@ NEON_PROJECT_ID=<id> npx tsx playground/project/get.ts
 
 # Delete requires an explicit project ID to prevent accidental deletion
 NEON_PROJECT_ID=<id> npx tsx playground/project/delete.ts
+
+# Branch operations
+npx tsx playground/branch/create.ts                        # auto-discovers project + ancestor
+npx tsx playground/branch/list.ts                          # auto-discovers project
+npx tsx playground/branch/get.ts                           # auto-discovers project + branch
+
+# Override project for branch operations
+NEON_PROJECT_ID=<id> npx tsx playground/branch/create.ts
+NEON_PROJECT_ID=<id> npx tsx playground/branch/list.ts
+NEON_PROJECT_ID=<id> npx tsx playground/branch/get.ts
+
+# Override both project and branch
+NEON_PROJECT_ID=<id> NEON_BRANCH_ID=<branch-timeline-id> npx tsx playground/branch/get.ts
+
+# Delete a specific branch (both IDs required to prevent accidental deletion)
+NEON_PROJECT_ID=<id> NEON_BRANCH_ID=<branch-timeline-id> npx tsx playground/branch/delete.ts
+
+# Branch lifecycle: create → list → get → delete → verify absence + root intact
+npx tsx playground/branch/lifecycle.ts
+NEON_PROJECT_ID=<id> npx tsx playground/branch/lifecycle.ts   # reuse existing project
 ```
 
 ### Environment variable overrides
@@ -501,6 +632,8 @@ These are optional debugging aids — no source editing needed for normal use.
 | `NEON_TENANT_ID` | Skip tenant auto-discovery; use this tenant ID directly |
 | `NEON_TIMELINE_ID` | Skip timeline auto-discovery; use this timeline ID (requires `NEON_TENANT_ID`) |
 | `NEON_PROJECT_ID` | Skip project auto-discovery; use this project/tenant ID directly |
+| `NEON_BRANCH_ID` | Skip branch auto-discovery; use this branch timeline ID (requires `NEON_PROJECT_ID`) |
+| `NEON_BRANCH_NAME` | Optional name to assign when creating a branch |
 
 Auto-discovery uses `getFirstTenantWithTimelines()`, which probes all tenants concurrently via `Promise.all` and returns the first one that owns at least one timeline. This correctly handles clusters where the first tenant has no timelines.
 
@@ -536,6 +669,8 @@ npm run test:watch
 - [x] Project API — `sdk.projects.get(id)` (full `Project` details)
 - [x] Project API — `sdk.projects.delete(id)` (full teardown — timelines + tenant)
 - [x] Integration test suite — tenant, timeline, project (create, list, get, delete, lifecycle, mixed cluster)
+- [x] Branch API — `sdk.projects.createBranch()`, `listBranches()`, `getBranch()`, `deleteBranch()`
+- [x] Branch integration tests — create, list, get, delete, lifecycle, safety (root protection, isolation)
 - [ ] `PageserverClient` + `PageserverService`
 - [ ] `MinioClient` + object storage operations
 - [ ] `PostgresClient` + database operations
