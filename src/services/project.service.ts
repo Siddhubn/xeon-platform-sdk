@@ -14,6 +14,7 @@ import type {
   TimelineInfo,
   TimelineCreateResponseStorcon,
   TenantTimelineDescribeResponse,
+  Lsn,
 } from "../types/timeline.js";
 
 // ---------------------------------------------------------------------------
@@ -87,6 +88,110 @@ export interface Project {
   readonly timelineCount: number;
   /** All timelines (shard-zero view). */
   readonly timelines: readonly TimelineInfo[];
+}
+
+// ---------------------------------------------------------------------------
+// Branch types
+//
+// A Branch is a Timeline created with TimelineCreateRequestBranch (i.e. it has
+// a non-null ancestor_timeline_id). The project's root Bootstrap Timeline is
+// excluded from all branch operations.
+//
+// Note on `name`: the Neon Storage Controller wire format has no name field on
+// timelines. `name` is accepted as optional metadata at creation time and
+// returned in-response. Callers who need persistence across SDK invocations
+// must store the name externally. The field is included to support future
+// dashboard tooling as described in the requirements.
+// ---------------------------------------------------------------------------
+
+/**
+ * Parameters for sdk.projects.createBranch().
+ */
+export interface BranchCreateRequest {
+  /**
+   * The project (tenant) to create the branch in.
+   * Required — every branch belongs to exactly one project.
+   */
+  readonly projectId: TenantId;
+
+  /**
+   * The timeline to branch from (ancestor).
+   * This is typically the project's root timeline, but any timeline within
+   * the same project is valid.
+   */
+  readonly ancestorTimelineId: TimelineId;
+
+  /**
+   * Optional LSN at which to branch.
+   * When omitted the branch is created at the ancestor's current tip (HEAD).
+   */
+  readonly ancestorLsn?: Lsn;
+
+  /**
+   * Optional human-readable name for the branch.
+   * Not persisted by the Storage Controller — for dashboard / tooling use.
+   */
+  readonly name?: string;
+}
+
+/**
+ * Result returned by sdk.projects.createBranch().
+ */
+export interface BranchCreateResult {
+  /** The project (tenant) that owns this branch. */
+  readonly projectId: TenantId;
+  /** The newly created branch timeline ID. */
+  readonly branchTimelineId: TimelineId;
+  /** The ancestor (parent) timeline ID. */
+  readonly ancestorTimelineId: TimelineId;
+  /** The LSN at which the branch was created (branch point). */
+  readonly ancestorLsn: Lsn | null;
+  /** Postgres major version inherited from the ancestor. */
+  readonly pgVersion: number;
+  /** Optional name supplied at creation time. */
+  readonly name: string | undefined;
+  /** Raw Storage Controller response. */
+  readonly timeline: TimelineCreateResponseStorcon;
+}
+
+/**
+ * Lightweight summary of a branch, returned by sdk.projects.listBranches().
+ */
+export interface BranchSummary {
+  /** The project (tenant) that owns this branch. */
+  readonly projectId: TenantId;
+  /** The branch timeline ID. */
+  readonly branchTimelineId: TimelineId;
+  /** The ancestor (parent) timeline ID. */
+  readonly ancestorTimelineId: TimelineId;
+  /** The LSN at which the branch was created. */
+  readonly ancestorLsn: Lsn | null;
+  /** Postgres major version. */
+  readonly pgVersion: number;
+  /** Current timeline state. */
+  readonly state: TimelineInfo["state"];
+  /** Last WAL record LSN. */
+  readonly lastRecordLsn: Lsn;
+}
+
+/**
+ * Full branch details returned by sdk.projects.getBranch().
+ */
+export interface Branch {
+  /** The project (tenant) that owns this branch. */
+  readonly projectId: TenantId;
+  /** The branch timeline ID. */
+  readonly branchTimelineId: TimelineId;
+  /** The ancestor (parent) timeline ID. */
+  readonly ancestorTimelineId: TimelineId;
+  /** The LSN at which the branch was created. */
+  readonly ancestorLsn: Lsn | null;
+  /** Postgres major version. */
+  readonly pgVersion: number;
+  /** Shard-zero view of this branch timeline. */
+  readonly timeline: TimelineInfo;
+  /** Cross-shard description (one entry per shard). */
+  readonly detail: TenantTimelineDescribeResponse;
 }
 
 // ---------------------------------------------------------------------------
@@ -387,5 +492,169 @@ export class ProjectService {
       if (err instanceof NotFoundError) return; // expected — deletion confirmed
       throw err;
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Branch — Create
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Creates a new Branch timeline within a Project.
+   *
+   * A Branch is a timeline created with `TimelineCreateRequestBranch` — it has
+   * a non-null `ancestor_timeline_id`. The project's root Bootstrap Timeline is
+   * never affected.
+   *
+   * Workflow:
+   *   1. Generate a random timeline ID.
+   *   2. POST /v1/tenant/:projectId/timeline with the branch request body.
+   *   3. Return BranchCreateResult.
+   *
+   * @param request - Branch parameters: projectId, ancestorTimelineId,
+   *   optional ancestorLsn (HEAD if omitted), optional name.
+   */
+  async createBranch(request: BranchCreateRequest): Promise<BranchCreateResult> {
+    const branchTimelineId = generateId();
+
+    const timeline = await this.timelines.create(request.projectId, {
+      new_timeline_id: branchTimelineId,
+      ancestor_timeline_id: request.ancestorTimelineId,
+      ...(request.ancestorLsn !== undefined
+        ? { ancestor_start_lsn: request.ancestorLsn }
+        : {}),
+    });
+
+    return {
+      projectId: request.projectId,
+      branchTimelineId,
+      ancestorTimelineId: request.ancestorTimelineId,
+      ancestorLsn: timeline.ancestor_lsn,
+      pgVersion: timeline.pg_version,
+      name: request.name,
+      timeline,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Branch — List
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Lists all Branch timelines for a Project.
+   *
+   * Returns only branch timelines — timelines whose `ancestor_timeline_id` is
+   * non-null. The project's root Bootstrap Timeline (ancestor_timeline_id === null)
+   * is excluded.
+   *
+   * Calls GET /v1/tenant/:projectId/timeline (pageserver passthrough) and
+   * filters the result locally.
+   *
+   * @param projectId - The 32-character hex project/tenant identifier.
+   */
+  async listBranches(projectId: TenantId): Promise<BranchSummary[]> {
+    const allTimelines = await this.timelines.list(projectId);
+
+    return allTimelines
+      .filter((tl): tl is TimelineInfo & { ancestor_timeline_id: TimelineId } =>
+        tl.ancestor_timeline_id !== null
+      )
+      .map((tl) => ({
+        projectId,
+        branchTimelineId: tl.timeline_id,
+        ancestorTimelineId: tl.ancestor_timeline_id,
+        ancestorLsn: tl.ancestor_lsn,
+        pgVersion: tl.pg_version,
+        state: tl.state,
+        lastRecordLsn: tl.last_record_lsn,
+      }));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Branch — Get
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Returns full details for a single Branch timeline.
+   *
+   * Calls:
+   *   1. GET /v1/tenant/:projectId/timeline — list all timelines (shard-zero view)
+   *   2. GET /control/v1/tenant/:projectId/timeline/:branchTimelineId — cross-shard describe
+   *
+   * Throws NotFoundError if:
+   *   - The project does not exist.
+   *   - The timeline does not exist.
+   *   - The timeline is the root Bootstrap Timeline (not a branch).
+   *
+   * @param projectId       - The 32-character hex project/tenant identifier.
+   * @param branchTimelineId - The 32-character hex branch timeline identifier.
+   */
+  async getBranch(projectId: TenantId, branchTimelineId: TimelineId): Promise<Branch> {
+    // Step 1 — shard-zero view: find the timeline in the list to get ancestor info
+    const allTimelines = await this.timelines.list(projectId);
+    const tl = allTimelines.find((t) => t.timeline_id === branchTimelineId);
+
+    if (tl === undefined) {
+      throw new NotFoundError("branch timeline", branchTimelineId);
+    }
+
+    if (tl.ancestor_timeline_id === null) {
+      throw new NotFoundError(
+        "branch timeline",
+        `${branchTimelineId} (this is the project root timeline, not a branch)`
+      );
+    }
+
+    // Step 2 — cross-shard describe
+    const detail = await this.timelines.get(projectId, branchTimelineId);
+
+    return {
+      projectId,
+      branchTimelineId,
+      ancestorTimelineId: tl.ancestor_timeline_id,
+      ancestorLsn: tl.ancestor_lsn,
+      pgVersion: tl.pg_version,
+      timeline: tl,
+      detail,
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Branch — Delete
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Deletes a single Branch timeline. Irreversible.
+   *
+   * Only the specified branch timeline is deleted. The project, the root
+   * Bootstrap Timeline, and all other timelines are left untouched.
+   *
+   * Throws NotFoundError if:
+   *   - The branch timeline does not exist.
+   *   - The specified timeline is the root Bootstrap Timeline.
+   *     (Deleting the root would destroy the project's database — use
+   *     sdk.projects.delete() for full project teardown instead.)
+   *
+   * @param projectId       - The 32-character hex project/tenant identifier.
+   * @param branchTimelineId - The 32-character hex branch timeline identifier.
+   */
+  async deleteBranch(projectId: TenantId, branchTimelineId: TimelineId): Promise<void> {
+    // Guard: verify this timeline is actually a branch (has an ancestor).
+    // This prevents accidental deletion of the root timeline via deleteBranch().
+    const allTimelines = await this.timelines.list(projectId);
+    const tl = allTimelines.find((t) => t.timeline_id === branchTimelineId);
+
+    if (tl === undefined) {
+      throw new NotFoundError("branch timeline", branchTimelineId);
+    }
+
+    if (tl.ancestor_timeline_id === null) {
+      throw new Error(
+        `Cannot delete branch timeline ${branchTimelineId}: ` +
+          `this is the project's root Bootstrap Timeline. ` +
+          `Use sdk.projects.delete(projectId) to delete the entire project.`
+      );
+    }
+
+    await this.timelines.delete(projectId, branchTimelineId);
   }
 }

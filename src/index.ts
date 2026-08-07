@@ -80,6 +80,23 @@ function buildStorageControllerClient(): StorageControllerClient {
  *   await sdk.projects.delete("abc123...");
  *   // project.tenantId, project.tenant, project.timelineId, project.timeline
  *
+ *   // Branches (create a branch timeline from an existing timeline)
+ *   const branch = await sdk.projects.createBranch({
+ *     projectId: "abc123...",
+ *     ancestorTimelineId: "def456...",
+ *     name: "feature/my-branch",   // optional
+ *   });
+ *   // branch.branchTimelineId, branch.ancestorTimelineId, branch.pgVersion
+ *
+ *   // Branches (list only branch timelines — root Bootstrap Timeline excluded)
+ *   const branches = await sdk.projects.listBranches("abc123...");
+ *
+ *   // Branches (get full branch details including cross-shard describe)
+ *   const detail = await sdk.projects.getBranch("abc123...", "ghi789...");
+ *
+ *   // Branches (delete a single branch — never deletes root or unrelated timelines)
+ *   await sdk.projects.deleteBranch("abc123...", "ghi789...");
+ *
  * Extension point: adding a new Neon component follows three steps:
  *   1. Create `src/clients/<name>.client.ts` + a `build<Name>Client()` builder.
  *   2. Create `src/services/<name>.service.ts`.
@@ -92,7 +109,7 @@ export class NeonSDK {
   /** Timeline operations: list(tenantId), get(tenantId, timelineId), create(), delete() */
   readonly timelines: TimelineService;
 
-  /** Project operations: create(), list(), get(id), delete(id) */
+  /** Project operations: create(), list(), get(id), delete(id), createBranch(), listBranches(id), getBranch(id, tlId), deleteBranch(id, tlId) */
   readonly projects: ProjectService;
 
   constructor() {
@@ -134,6 +151,10 @@ export type {
   ProjectCreateResult,
   ProjectSummary,
   Project,
+  BranchCreateRequest,
+  BranchCreateResult,
+  BranchSummary,
+  Branch,
 } from "./services/project.service.js";
 
 // Errors
