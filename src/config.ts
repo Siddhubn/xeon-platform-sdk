@@ -8,7 +8,15 @@ import { ConfigurationError } from "./errors/index.js";
 
 export interface StorageConfig {
   readonly controllerUrl: string;
+  /**
+   * Pageserver base URL.
+   * Required when PageserverClient is implemented; optional for current SDK usage.
+   */
   readonly pageserverUrl: string;
+  /**
+   * Endpoint storage base URL.
+   * Required when EndpointStorageClient is implemented; optional for current SDK usage.
+   */
   readonly endpointStorageUrl: string;
 }
 

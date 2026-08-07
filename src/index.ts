@@ -2,6 +2,7 @@ import { config } from "./config.js";
 import { StorageControllerClient } from "./clients/storage-controller.client.js";
 import { TenantService } from "./services/tenant.service.js";
 import { TimelineService } from "./services/timeline.service.js";
+import { ProjectService } from "./services/project.service.js";
 import { createHttpClient } from "./utils/http.js";
 
 // ---------------------------------------------------------------------------
@@ -65,23 +66,41 @@ function buildStorageControllerClient(): StorageControllerClient {
  *   // Timelines (delete — DELETE /v1/tenant/:id/timeline/:id)
  *   await sdk.timelines.delete("abc123...", "def456...");
  *
+ *   // Projects (Tenant + Bootstrap Timeline in one call)
+ *   const project = await sdk.projects.create();
+ *   // project.tenantId, project.tenant, project.timelineId, project.timeline
+ *
+ *   // Projects (list all as ProjectSummary[])
+ *   const projects = await sdk.projects.list();
+ *
+ *   // Projects (get full details — returns Project)
+ *   const detail = await sdk.projects.get("abc123...");
+ *
+ *   // Projects (delete — removes all timelines then the tenant)
+ *   await sdk.projects.delete("abc123...");
+ *   // project.tenantId, project.tenant, project.timelineId, project.timeline
+ *
  * Extension point: adding a new Neon component follows three steps:
  *   1. Create `src/clients/<name>.client.ts` + a `build<Name>Client()` builder.
  *   2. Create `src/services/<name>.service.ts`.
  *   3. Add `readonly <name>: <NameService>` here and assign it in the constructor.
  */
 export class NeonSDK {
-  /** Tenant operations: list(), get(id) */
+  /** Tenant operations: list(), get(id), describe(id), create(r), delete(id) */
   readonly tenants: TenantService;
 
-  /** Timeline operations: list(tenantId), get(tenantId, timelineId) */
+  /** Timeline operations: list(tenantId), get(tenantId, timelineId), create(), delete() */
   readonly timelines: TimelineService;
+
+  /** Project operations: create(), list(), get(id), delete(id) */
+  readonly projects: ProjectService;
 
   constructor() {
     const storageController = buildStorageControllerClient();
 
     this.tenants = new TenantService(storageController);
     this.timelines = new TimelineService(storageController);
+    this.projects = new ProjectService(this.tenants, this.timelines);
   }
 }
 
@@ -110,6 +129,12 @@ export { StorageControllerClient } from "./clients/storage-controller.client.js"
 // Services
 export { TenantService } from "./services/tenant.service.js";
 export { TimelineService } from "./services/timeline.service.js";
+export { ProjectService } from "./services/project.service.js";
+export type {
+  ProjectCreateResult,
+  ProjectSummary,
+  Project,
+} from "./services/project.service.js";
 
 // Errors
 export {
@@ -146,7 +171,6 @@ export type {
   TimelineArchivalState,
   Lsn,
   OffloadedTimelineInfo,
-  TimelinesInfoAndOffloaded,
   TimelineCreateRequest,
   TimelineCreateRequestBranch,
   TimelineCreateRequestBootstrap,
