@@ -3,6 +3,7 @@ import { StorageControllerClient } from "./clients/storage-controller.client.js"
 import { TenantService } from "./services/tenant.service.js";
 import { TimelineService } from "./services/timeline.service.js";
 import { ProjectService } from "./services/project.service.js";
+import { NodeService } from "./services/node.service.js";
 import { createHttpClient } from "./utils/http.js";
 
 // ---------------------------------------------------------------------------
@@ -97,6 +98,36 @@ function buildStorageControllerClient(): StorageControllerClient {
  *   // Branches (delete a single branch — never deletes root or unrelated timelines)
  *   await sdk.projects.deleteBranch("abc123...", "ghi789...");
  *
+ *   // Nodes (list all pageserver nodes — GET /control/v1/node)
+ *   const nodes = await sdk.nodes.list();
+ *
+ *   // Nodes (single node status — GET /control/v1/node/:node_id)
+ *   const node = await sdk.nodes.get(1);
+ *
+ *   // Nodes (register a new pageserver — POST /control/v1/node)
+ *   await sdk.nodes.register({
+ *     node_id: 1,
+ *     listen_http_addr: "pageserver-1", listen_http_port: 9898,
+ *     listen_pg_addr:   "pageserver-1", listen_pg_port:   64000,
+ *     availability_zone_id: "us-east-1a",
+ *   });
+ *
+ *   // Nodes (configure availability / scheduling — PUT /control/v1/node/:id/config)
+ *   await sdk.nodes.configure(1, { node_id: 1, scheduling: "Pause" });
+ *
+ *   // Nodes (scheduling convenience helpers — all via configure(), no new endpoints)
+ *   await sdk.nodes.drain(1);        // scheduling → "Draining"
+ *   await sdk.nodes.cancelDrain(1);  // scheduling → "Active"
+ *   await sdk.nodes.fill(1);         // scheduling → "Filling"
+ *   await sdk.nodes.cancelFill(1);   // scheduling → "Active"
+ *
+ *   // Nodes (async deletion — PUT /control/v1/node/:id/delete)
+ *   await sdk.nodes.delete(1);               // start deletion; returns immediately
+ *   await sdk.nodes.delete(1, {force:true}); // skip waiting for observed locations
+ *
+ *   // Nodes (cancel an in-progress deletion — DELETE /control/v1/node/:id/delete)
+ *   await sdk.nodes.cancelDelete(1);
+ *
  * Extension point: adding a new Neon component follows three steps:
  *   1. Create `src/clients/<name>.client.ts` + a `build<Name>Client()` builder.
  *   2. Create `src/services/<name>.service.ts`.
@@ -112,12 +143,16 @@ export class NeonSDK {
   /** Project operations: create(), list(), get(id), delete(id), createBranch(), listBranches(id), getBranch(id, tlId), deleteBranch(id, tlId) */
   readonly projects: ProjectService;
 
+  /** Node operations: list(), get(nodeId), register(r), configure(nodeId,r), drain(nodeId), cancelDrain(nodeId), fill(nodeId), cancelFill(nodeId), delete(nodeId,opts), cancelDelete(nodeId) */
+  readonly nodes: NodeService;
+
   constructor() {
     const storageController = buildStorageControllerClient();
 
     this.tenants = new TenantService(storageController);
     this.timelines = new TimelineService(storageController);
     this.projects = new ProjectService(this.tenants, this.timelines);
+    this.nodes = new NodeService(storageController);
   }
 }
 
@@ -147,6 +182,7 @@ export { StorageControllerClient } from "./clients/storage-controller.client.js"
 export { TenantService } from "./services/tenant.service.js";
 export { TimelineService } from "./services/timeline.service.js";
 export { ProjectService } from "./services/project.service.js";
+export { NodeService } from "./services/node.service.js";
 export type {
   ProjectCreateResult,
   ProjectSummary,
@@ -201,3 +237,14 @@ export type {
   SafekeepersInfo,
   TenantTimelineDescribeResponse,
 } from "./types/timeline.js";
+
+// Node types
+export type {
+  NodeId,
+  NodeAvailability,
+  NodeAvailabilityWrapper,
+  NodeSchedulingPolicy,
+  NodeRegisterRequest,
+  NodeConfigureRequest,
+  NodeDescribeResponse,
+} from "./types/node.js";

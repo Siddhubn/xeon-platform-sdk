@@ -19,6 +19,7 @@ import type {
   TimelineCreateResponseStorcon,
   TenantTimelineDescribeResponse,
 } from "../types/timeline.js";
+import type { NodeId, NodeDescribeResponse, NodeRegisterRequest, NodeConfigureRequest } from "../types/node.js";
 
 /**
  * HTTP client for the Neon Storage Controller API.
@@ -77,6 +78,35 @@ export class StorageControllerClient {
   private async del(path: string): Promise<void> {
     try {
       await this.client.delete(path);
+    } catch (err) {
+      throw StorageControllerClient.wrapError(err, path);
+    }
+  }
+
+  private async put<T>(path: string, body: unknown): Promise<T> {
+    try {
+      const response = await this.client.put<T>(path, body);
+      return response.data;
+    } catch (err) {
+      throw StorageControllerClient.wrapError(err, path);
+    }
+  }
+
+  private async putVoid(path: string, body: unknown): Promise<void> {
+    try {
+      await this.client.put(path, body);
+    } catch (err) {
+      throw StorageControllerClient.wrapError(err, path);
+    }
+  }
+
+  /**
+   * Issues a PUT with no request body (query-params only).
+   * Used for endpoints like node delete that take only path + query params.
+   */
+  private async putEmpty(path: string): Promise<void> {
+    try {
+      await this.client.put(path);
     } catch (err) {
       throw StorageControllerClient.wrapError(err, path);
     }
@@ -252,5 +282,131 @@ export class StorageControllerClient {
     timelineId: TimelineId
   ): Promise<void> {
     return this.del(`/v1/tenant/${tenantId}/timeline/${timelineId}`);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Node operations
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Lists all pageserver nodes registered with the Storage Controller.
+   *
+   * Calls: GET /control/v1/node
+   *
+   * This endpoint lives on the administrative surface (/control/v1/) and
+   * returns every node known to the controller regardless of availability
+   * state. Nodes may be Active, Offline, or Decomissioned.
+   *
+   * Returns NodeDescribeResponse[] — the same shape as the single-node
+   * status endpoint, making it straightforward to process both uniformly.
+   */
+  async listNodes(): Promise<NodeDescribeResponse[]> {
+    return this.fetch<NodeDescribeResponse[]>("/control/v1/node");
+  }
+
+  /**
+   * Returns the status of a single pageserver node.
+   *
+   * Calls: GET /control/v1/node/:node_id
+   *
+   * Returns NodeDescribeResponse with the node's availability state,
+   * scheduling policy, listen addresses, and shard counts from the
+   * Storage Controller's in-memory state.
+   *
+   * @param nodeId - The numeric node identifier.
+   */
+  async getNode(nodeId: NodeId): Promise<NodeDescribeResponse> {
+    return this.fetch<NodeDescribeResponse>(`/control/v1/node/${nodeId}`);
+  }
+
+  /**
+   * Registers a new pageserver node with the Storage Controller.
+   *
+   * Calls: POST /control/v1/node  (Auth scope: Infra)
+   *
+   * Typically called by the pageserver on startup to announce its listen
+   * addresses. Re-registering an existing node (e.g. after a restart)
+   * is safe — the controller updates the stored addresses in place.
+   *
+   * Returns void on success (HTTP 200, empty body).
+   *
+   * @param request - NodeRegisterRequest with the node's ID and listen addresses.
+   */
+  async registerNode(request: NodeRegisterRequest): Promise<void> {
+    return this.post<void>("/control/v1/node", request);
+  }
+
+  /**
+   * Updates the availability state and/or scheduling policy of a node.
+   *
+   * Calls: PUT /control/v1/node/:node_id/config  (Auth scope: Admin)
+   *
+   * Both `availability` and `scheduling` are optional in the request body.
+   * Omitting a field leaves the current value unchanged on the controller.
+   *
+   * The `node_id` field in the request body must equal the path parameter;
+   * the Storage Controller returns HTTP 400 if they differ.
+   *
+   * Returns void on success (HTTP 200, empty body).
+   *
+   * @param nodeId  - The numeric node identifier (used in the URL path).
+   * @param request - NodeConfigureRequest — must include node_id matching nodeId.
+   */
+  async configureNode(nodeId: NodeId, request: NodeConfigureRequest): Promise<void> {
+    return this.putVoid(`/control/v1/node/${nodeId}/config`, request);
+  }
+
+  /**
+   * Starts the asynchronous deletion of a pageserver node.
+   *
+   * Calls: PUT /control/v1/node/:node_id/delete[?force=true]  (Auth scope: Admin)
+   *
+   * The Storage Controller performs deletion asynchronously in a background
+   * task. This method returns as soon as the task has been accepted (HTTP 200).
+   * The actual deletion — migrating all shards away and removing the node from
+   * the registry — continues in the background.
+   *
+   * Preconditions enforced by the Storage Controller:
+   *   • Node must exist (404 if not)
+   *   • No other background operation may be in progress (409 Conflict)
+   *   • At least one other schedulable node must exist (412 PreconditionFailed)
+   *   • Node scheduling must be Active or Pause (412 if Draining/Filling/Deleting)
+   *
+   * When force=true the controller skips waiting for observed locations to be
+   * moved away before writing the tombstone, allowing deletion to complete even
+   * if the node is unreachable.
+   *
+   * After this call the node's scheduling policy transitions to "Deleting".
+   * Poll GET /control/v1/node/:node_id until it returns HTTP 404 (NotFoundError)
+   * to confirm that the background task has completed.
+   *
+   * @param nodeId  - The numeric node identifier.
+   * @param options - Optional flags: force (default false).
+   */
+  async startNodeDelete(
+    nodeId: NodeId,
+    options?: { force?: boolean }
+  ): Promise<void> {
+    const force = options?.force ?? false;
+    const query = force ? "?force=true" : "";
+    return this.putEmpty(`/control/v1/node/${nodeId}/delete${query}`);
+  }
+
+  /**
+   * Cancels an in-progress asynchronous node deletion.
+   *
+   * Calls: DELETE /control/v1/node/:node_id/delete  (Auth scope: Infra)
+   *
+   * Signals the background deletion task to stop via a cancellation token.
+   * The Storage Controller restores the node's scheduling policy to whatever
+   * it was before the deletion started (Active or Pause).
+   *
+   * Returns HTTP 202 Accepted. Throws PreconditionFailed (ApiError) if no
+   * deletion is currently in progress for the given node.
+   *
+   * @param nodeId - The numeric node identifier.
+   */
+  async cancelNodeDelete(nodeId: NodeId): Promise<void> {
+    return this.del(`/control/v1/node/${nodeId}/delete`);
   }
 }
