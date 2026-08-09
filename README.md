@@ -171,6 +171,12 @@ The Storage Controller exposes two HTTP surfaces on the same port:
 | `sdk.projects.listBranches(id)` | `GET /v1/tenant/:id/timeline` (client-side filter) | v1 | Excludes root Bootstrap Timeline |
 | `sdk.projects.getBranch(id,tl)` | `GET /v1/tenant/:id/timeline` + `GET /control/v1/tenant/:id/timeline/:tl` | v1 + admin | Shard-zero view + cross-shard describe |
 | `sdk.projects.deleteBranch(id,tl)` | `DELETE /v1/tenant/:id/timeline/:tl` | v1 | Only deletes the specified branch |
+| `sdk.nodes.list()` | `GET /control/v1/node` | admin | Returns `NodeDescribeResponse[]` |
+| `sdk.nodes.get(id)` | `GET /control/v1/node/:node_id` | admin | Returns `NodeDescribeResponse` |
+| `sdk.nodes.register(r)` | `POST /control/v1/node` | infra | Register / re-register a pageserver |
+| `sdk.nodes.configure(id,r)` | `PUT /control/v1/node/:node_id/config` | admin | Update availability / scheduling |
+| `sdk.nodes.delete(id,opts)` | `PUT /control/v1/node/:node_id/delete[?force]` | admin | Start async node deletion |
+| `sdk.nodes.cancelDelete(id)` | `DELETE /control/v1/node/:node_id/delete` | infra | Cancel in-progress deletion |
 
 ---
 
@@ -483,6 +489,249 @@ const branch = await sdk.timelines.create(tenantId, {
 await sdk.timelines.delete(tenantId, timelineId);
 ```
 
+### Nodes
+
+A **Node** is a pageserver instance registered with the Storage Controller. The Node API surfaces cluster topology information and provides administrative control over node availability, scheduling, and lifecycle.
+
+#### Node Architecture
+
+Nodes are the physical storage units of a Neon cluster. Each node runs a `pageserver` binary that stores tenant shard data. The Storage Controller maintains a registry of all nodes and orchestrates shard placement across them.
+
+```
+NeonSDK
+  └── sdk.nodes                    ← NodeService
+        ↓
+  StorageControllerClient
+        ↓
+  GET/POST/PUT/DELETE /control/v1/node/*
+        ↓
+  Storage Controller (storage_controller/)
+        ├── In-memory node registry
+        ├── Scheduler (shard placement)
+        └── Background task runner (drain, fill, delete)
+```
+
+All node endpoints are on the `/control/v1/` administrative surface. The Virtual Pageserver surface (`/v1/`) has no node endpoints.
+
+**Pagination:** `GET /control/v1/node` returns all nodes in a single response sorted by ID. No pagination parameters are supported — the Storage Controller `handle_node_list` returns the complete set.
+
+#### Node Lifecycle
+
+A node transitions through these states during its lifetime:
+
+```
+[not registered]
+      │
+      │  register()   POST /control/v1/node
+      ▼
+  scheduling: Active, availability: WarmingUp
+      │
+      │  (heartbeat succeeds)
+      ▼
+  scheduling: Active, availability: Active
+      │
+      ├── configure(scheduling: Pause)      ← stop new placements
+      ├── drain()    → scheduling: Draining ← migrate primaries away
+      │     └── cancelDrain() → Active
+      ├── fill()     → scheduling: Filling  ← accept shard migrations
+      │     └── cancelFill()  → Active
+      │
+      │  delete()   PUT /control/v1/node/:id/delete
+      ▼
+  scheduling: Deleting  ← background task running
+      │
+      │  (all shards migrated, tombstone written)
+      ▼
+  [removed from registry — get() throws NotFoundError]
+```
+
+**`scheduling`** controls the Storage Controller's placement decisions.
+**`availability`** reflects the heartbeat state of the node.
+
+#### list / get
+
+```typescript
+const sdk = new NeonSDK();
+
+// List all pageserver nodes — returns NodeDescribeResponse[]
+// Uses GET /control/v1/node (admin surface)
+// All nodes are returned regardless of availability state, sorted by ID.
+// Pagination is NOT supported — the endpoint always returns the complete list.
+const nodes = await sdk.nodes.list();
+
+for (const n of nodes) {
+  // n.id                    — numeric node identifier
+  // n.availability          — "Active" | "WarmingUp" | "Offline"
+  // n.scheduling            — "Active" | "Filling" | "Pause" | "Draining" | "Deleting"
+  // n.listen_http_addr      — hostname/IP for the pageserver HTTP API
+  // n.listen_http_port      — port for the pageserver HTTP API
+  // n.listen_pg_addr        — hostname/IP for the PostgreSQL protocol port
+  // n.listen_pg_port        — port for the PostgreSQL protocol
+  // n.listen_grpc_addr      — hostname/IP for the gRPC port
+  // n.listen_grpc_port      — port for the gRPC protocol
+  // n.primary_shard_count   — number of primary (attached) shards on this node
+  // n.secondary_shard_count — number of secondary (warming) shards on this node
+  // n.availability_zone_id  — AZ identifier, empty string when not configured
+  console.log(n.id, n.availability, n.scheduling);
+}
+
+// Filter to only active nodes
+const activeNodes = nodes.filter((n) => n.availability === "Active");
+
+// Get a single node by ID — returns NodeDescribeResponse
+// Uses GET /control/v1/node/:node_id (admin surface)
+// Throws NotFoundError (HTTP 404) if the node does not exist.
+const node = await sdk.nodes.get(1);
+console.log(`Node ${node.id}: ${node.availability} / ${node.scheduling}`);
+```
+
+#### register
+
+```typescript
+// Register a new pageserver node — POST /control/v1/node (Infra scope)
+// Typically called by the pageserver on startup to announce its addresses.
+// Re-registering an existing node is safe (updates addresses in place).
+// Returns void on success.
+await sdk.nodes.register({
+  node_id:              1,
+  listen_http_addr:     "pageserver-1",
+  listen_http_port:     9898,
+  listen_pg_addr:       "pageserver-1",
+  listen_pg_port:       64000,
+  availability_zone_id: "us-east-1a",    // empty string if not using AZ-awareness
+  // optional fields:
+  // listen_grpc_addr:  "pageserver-1",
+  // listen_grpc_port:  50051,
+  // listen_https_port: 9899,
+  // node_ip_addr:      "10.0.1.5",      // for Hadron DNS update
+});
+```
+
+#### configure
+
+```typescript
+// Update a node's availability and/or scheduling policy.
+// Uses PUT /control/v1/node/:node_id/config (Admin scope).
+// Both fields are optional — omit any field whose current value should be preserved.
+// The node_id in the body must match the first argument.
+// Returns void on success.
+
+// Pause scheduling (no new primaries placed here) before draining
+await sdk.nodes.configure(1, {
+  node_id:    1,
+  scheduling: "Pause",
+});
+
+// Mark offline explicitly
+await sdk.nodes.configure(1, {
+  node_id:      1,
+  availability: "Offline",
+});
+
+// Set both at once
+await sdk.nodes.configure(1, {
+  node_id:      1,
+  availability: "Active",
+  scheduling:   "Active",
+});
+```
+
+> **NodeAvailabilityWrapper vs NodeAvailability:** The wire type for `availability` in request bodies and describe responses is `NodeAvailabilityWrapper` (`"Active" | "WarmingUp" | "Offline"`). The older `NodeAvailability` type alias is kept for backwards compatibility but new code should use `NodeAvailabilityWrapper`.
+
+#### Node Deletion
+
+Node deletion is **asynchronous**. `sdk.nodes.delete()` starts a background task on the Storage Controller and returns immediately — it does not wait for the node to be removed.
+
+**Workflow inside the Storage Controller after `delete()` returns:**
+1. Node scheduling transitions to `"Deleting"` (set synchronously before HTTP 200 is returned)
+2. All shard primaries are migrated to other nodes
+3. A tombstone is written to the database
+4. The node is removed from the in-memory registry
+
+```typescript
+const sdk = new NeonSDK();
+
+// Start asynchronous deletion — returns as soon as the task is accepted.
+// Does NOT wait for the node to be gone.
+await sdk.nodes.delete(1);
+
+// With force=true: skip waiting for live-migration reconcilers to complete.
+// Use when the node is unreachable and normal graceful drain cannot proceed.
+await sdk.nodes.delete(1, { force: true });
+
+// Poll manually until the node disappears:
+import { NotFoundError } from "neon-platform-sdk";
+
+async function waitUntilGone(nodeId: number, timeoutMs = 60_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      await sdk.nodes.get(nodeId);
+    } catch (err) {
+      if (err instanceof NotFoundError) return; // ← deletion confirmed
+      throw err;
+    }
+    if (Date.now() >= deadline) throw new Error("Timed out");
+    await new Promise((r) => setTimeout(r, 1_000));
+  }
+}
+
+await sdk.nodes.delete(1);
+await waitUntilGone(1);
+// Or use waitForNodeDeletion() from playground/shared/node-helper.ts in scripts/tests
+```
+
+```typescript
+// Cancel an in-progress deletion.
+// Throws ApiError (412 PreconditionFailed) if no deletion is running.
+await sdk.nodes.cancelDelete(1);
+
+// After cancel, verify scheduling was restored:
+const node = await sdk.nodes.get(1);
+console.log(node.scheduling); // "Active" or "Pause"
+```
+
+> **`NodeSchedulingPolicy` — `"Deleting"` variant:** The `Deleting` state is set internally by `start_node_delete` on the Storage Controller and cannot be set via `sdk.nodes.configure()`. Do not attempt to set it manually. When `sdk.nodes.get()` returns `scheduling: "Deleting"` it means a background deletion task is in progress. Poll until `NotFoundError` to confirm completion.
+
+> **Preconditions enforced by the Storage Controller:**
+> - Node must exist (404 NotFoundError if not)
+> - No other background operation may be running (409 ApiError)
+> - At least one other schedulable node must exist (412 ApiError)
+> - Node scheduling must be `Active` or `Pause` (412 ApiError if `Draining`, `Filling`, or already `Deleting`)
+
+#### Node Scheduling Helpers
+
+Four convenience methods wrap `configure()` for the two most common scheduling transitions. They call `PUT /control/v1/node/:id/config` — no new HTTP endpoints are introduced.
+
+```typescript
+const sdk = new NeonSDK();
+
+// Start draining — scheduling → "Draining"
+// The controller stops placing new primaries here and migrates existing ones away.
+await sdk.nodes.drain(1);
+
+// Cancel drain — scheduling → "Active"
+// Restores normal placement. Use to abort a drain before it completes.
+await sdk.nodes.cancelDrain(1);
+
+// Start filling — scheduling → "Filling"
+// The controller actively migrates shards onto this node until target load is reached.
+await sdk.nodes.fill(1);
+
+// Cancel fill — scheduling → "Active"
+// Stops active shard migration onto this node.
+await sdk.nodes.cancelFill(1);
+```
+
+Each helper is exactly equivalent to the corresponding `configure()` call:
+
+| Helper | Equivalent configure() call |
+|---|---|
+| `sdk.nodes.drain(id)` | `sdk.nodes.configure(id, { node_id: id, scheduling: "Draining" })` |
+| `sdk.nodes.cancelDrain(id)` | `sdk.nodes.configure(id, { node_id: id, scheduling: "Active" })` |
+| `sdk.nodes.fill(id)` | `sdk.nodes.configure(id, { node_id: id, scheduling: "Filling" })` |
+| `sdk.nodes.cancelFill(id)` | `sdk.nodes.configure(id, { node_id: id, scheduling: "Active" })` |
+
 ---
 
 ## Repository Structure
@@ -497,10 +746,12 @@ neon-platform-sdk/
 │   ├── services/
 │   │   ├── tenant.service.ts                 Tenant CRUD (list, get, describe, create, delete)
 │   │   ├── timeline.service.ts               Timeline CRUD (list, get, create, delete)
-│   │   └── project.service.ts                Project = Tenant + Bootstrap Timeline; Branch management
+│   │   ├── project.service.ts                Project = Tenant + Bootstrap Timeline; Branch management
+│   │   └── node.service.ts                   Node operations (list, get, register, configure, drain/fill helpers, delete, cancelDelete)
 │   ├── types/
 │   │   ├── tenant.ts                         Tenant wire-format types (mirrors Rust models)
-│   │   └── timeline.ts                       Timeline wire-format types (mirrors Rust models)
+│   │   ├── timeline.ts                       Timeline wire-format types (mirrors Rust models)
+│   │   └── node.ts                           Node wire-format types (NodeDescribeResponse, NodeSchedulingPolicy incl. Deleting, etc.)
 │   ├── errors/
 │   │   └── index.ts                          SdkError → ApiError → NotFoundError etc.
 │   ├── utils/
@@ -512,7 +763,8 @@ neon-platform-sdk/
 │   ├── tenant.test.ts                        Tenant integration tests
 │   ├── timeline.test.ts                      Timeline integration tests
 │   ├── project.test.ts                       Project lifecycle, list, get, delete, mixed cluster tests
-│   └── branch.test.ts                        Branch create, list, get, delete, lifecycle, safety tests
+│   ├── branch.test.ts                        Branch create, list, get, delete, lifecycle, safety tests
+│   └── node.test.ts                          Node list, get, delete, cancelDelete, waitForNodeDeletion, lifecycle
 ├── playground/
 │   ├── smoke.ts                              Read-only smoke test — no mutations
 │   ├── test.ts                               Entry point (runs smoke.ts)
@@ -521,7 +773,8 @@ neon-platform-sdk/
 │   │   ├── random.ts                         generateTenantId()
 │   │   ├── tenant-helper.ts                  getFirstTenant, createTemporaryTenant, etc.
 │   │   ├── timeline-helper.ts                getFirstTimeline, createTemporaryTimeline, etc.
-│   │   └── branch-helper.ts                  getFirstBranch, createTemporaryBranch, etc.
+│   │   ├── branch-helper.ts                  getFirstBranch, createTemporaryBranch, etc.
+│   │   └── node-helper.ts                    resolveNodeId, waitForNodeDeletion, waitForNodeDeletionWithSdk
 │   ├── tenant/
 │   │   ├── list.ts                           sdk.tenants.list()
 │   │   ├── get.ts                            sdk.tenants.get()
@@ -540,12 +793,24 @@ neon-platform-sdk/
 │   │   ├── list.ts                           sdk.projects.list()
 │   │   ├── get.ts                            sdk.projects.get() — auto-discovers project
 │   │   └── delete.ts                         sdk.projects.delete() — NEON_PROJECT_ID required
-│   └── branch/
-│       ├── create.ts                         sdk.projects.createBranch() — auto-discovers project+ancestor
-│       ├── list.ts                           sdk.projects.listBranches() — auto-discovers project
-│       ├── get.ts                            sdk.projects.getBranch() — auto-discovers project+branch
-│       ├── delete.ts                         sdk.projects.deleteBranch() — NEON_PROJECT_ID + NEON_BRANCH_ID
-│       └── lifecycle.ts                      create → list → get → delete → verify absence + root intact
+│   ├── branch/
+│   │   ├── create.ts                         sdk.projects.createBranch() — auto-discovers project+ancestor
+│   │   ├── list.ts                           sdk.projects.listBranches() — auto-discovers project
+│   │   ├── get.ts                            sdk.projects.getBranch() — auto-discovers project+branch
+│   │   ├── delete.ts                         sdk.projects.deleteBranch() — NEON_PROJECT_ID + NEON_BRANCH_ID
+│   │   └── lifecycle.ts                      create → list → get → delete → verify absence + root intact
+│   └── node/
+│       ├── list.ts                           sdk.nodes.list()
+│       ├── get.ts                            sdk.nodes.get() — auto-discovers first node
+│       ├── register.ts                       sdk.nodes.register() — all addresses via env vars
+│       ├── configure.ts                      sdk.nodes.configure() — NEON_NODE_ID + NEON_AVAILABILITY / NEON_SCHEDULING
+│       ├── drain.ts                          sdk.nodes.drain() — scheduling → Draining
+│       ├── cancel-drain.ts                   sdk.nodes.cancelDrain() — scheduling → Active
+│       ├── fill.ts                           sdk.nodes.fill() — scheduling → Filling
+│       ├── cancel-fill.ts                    sdk.nodes.cancelFill() — scheduling → Active
+│       ├── delete.ts                         sdk.nodes.delete() — start async deletion, poll until gone
+│       ├── cancel-delete.ts                  sdk.nodes.cancelDelete() — cancel in-progress deletion
+│       └── delete-lifecycle.ts               Full async deletion workflow: start → verify Deleting → poll → confirm gone
 ├── .env.example                              Required environment variables
 ├── vitest.config.ts                          Vitest configuration (integration tests)
 ├── tsconfig.json
@@ -621,6 +886,47 @@ NEON_PROJECT_ID=<id> NEON_BRANCH_ID=<branch-timeline-id> npx tsx playground/bran
 # Branch lifecycle: create → list → get → delete → verify absence + root intact
 npx tsx playground/branch/lifecycle.ts
 NEON_PROJECT_ID=<id> npx tsx playground/branch/lifecycle.ts   # reuse existing project
+
+# Node operations (read-only — no mutations)
+npx tsx playground/node/list.ts                               # list all pageserver nodes
+npx tsx playground/node/get.ts                                # auto-discovers first node
+NEON_NODE_ID=<id> npx tsx playground/node/get.ts              # get a specific node
+
+# Node administration
+# Register a new node (all addresses required via env vars)
+NEON_NODE_ID=1 NEON_HTTP_ADDR=ps1 NEON_HTTP_PORT=9898 \
+  NEON_PG_ADDR=ps1 NEON_PG_PORT=64000 \
+  npx tsx playground/node/register.ts
+
+# Configure a node — at least one of NEON_AVAILABILITY or NEON_SCHEDULING required
+# Auto-discovers first node if NEON_NODE_ID is omitted
+NEON_NODE_ID=<id> NEON_SCHEDULING=Pause npx tsx playground/node/configure.ts
+NEON_NODE_ID=<id> NEON_AVAILABILITY=Offline npx tsx playground/node/configure.ts
+NEON_NODE_ID=<id> NEON_AVAILABILITY=Active NEON_SCHEDULING=Active npx tsx playground/node/configure.ts
+
+# Node scheduling helpers (all via configure(), no new endpoints)
+# Auto-discovers first node if NEON_NODE_ID is omitted
+npx tsx playground/node/drain.ts                              # scheduling → Draining
+npx tsx playground/node/cancel-drain.ts                       # scheduling → Active
+npx tsx playground/node/fill.ts                               # scheduling → Filling
+npx tsx playground/node/cancel-fill.ts                        # scheduling → Active
+
+NEON_NODE_ID=<id> npx tsx playground/node/drain.ts
+NEON_NODE_ID=<id> npx tsx playground/node/cancel-drain.ts
+NEON_NODE_ID=<id> npx tsx playground/node/fill.ts
+NEON_NODE_ID=<id> npx tsx playground/node/cancel-fill.ts
+
+# Node deletion (asynchronous — starts background task, polls until node disappears)
+# Requires at least 2 schedulable nodes on the cluster
+NEON_NODE_ID=<id> npx tsx playground/node/delete.ts
+NEON_NODE_ID=<id> NEON_FORCE_DELETE=true npx tsx playground/node/delete.ts
+
+# Cancel an in-progress deletion
+NEON_NODE_ID=<id> npx tsx playground/node/cancel-delete.ts
+
+# Full deletion lifecycle: start → verify Deleting → poll → confirm gone
+NEON_NODE_ID=<id> npx tsx playground/node/delete-lifecycle.ts
+NEON_NODE_ID=<id> NEON_FORCE_DELETE=true npx tsx playground/node/delete-lifecycle.ts
 ```
 
 ### Environment variable overrides
@@ -634,6 +940,19 @@ These are optional debugging aids — no source editing needed for normal use.
 | `NEON_PROJECT_ID` | Skip project auto-discovery; use this project/tenant ID directly |
 | `NEON_BRANCH_ID` | Skip branch auto-discovery; use this branch timeline ID (requires `NEON_PROJECT_ID`) |
 | `NEON_BRANCH_NAME` | Optional name to assign when creating a branch |
+| `NEON_NODE_ID` | Skip node auto-discovery; use this numeric node ID directly |
+| `NEON_HTTP_ADDR` | Pageserver HTTP listen address (register only) |
+| `NEON_HTTP_PORT` | Pageserver HTTP listen port (register only) |
+| `NEON_PG_ADDR` | Pageserver PG listen address (register only) |
+| `NEON_PG_PORT` | Pageserver PG listen port (register only) |
+| `NEON_AZ` | Availability zone ID for node registration (default: empty string) |
+| `NEON_GRPC_ADDR` | gRPC listen address (register, optional) |
+| `NEON_GRPC_PORT` | gRPC listen port (register, optional) |
+| `NEON_HTTPS_PORT` | HTTPS listen port (register, optional) |
+| `NEON_NODE_IP` | Node reachable IP address for Hadron DNS update (register, optional) |
+| `NEON_AVAILABILITY` | New availability state for node configure: `Active` \| `WarmingUp` \| `Offline` |
+| `NEON_SCHEDULING` | New scheduling policy for node configure: `Active` \| `Filling` \| `Pause` \| `Draining` |
+| `NEON_FORCE_DELETE` | Set to `true` to pass `force=true` to node deletion (skips waiting for observed locations) |
 
 Auto-discovery uses `getFirstTenantWithTimelines()`, which probes all tenants concurrently via `Promise.all` and returns the first one that owns at least one timeline. This correctly handles clusters where the first tenant has no timelines.
 
@@ -671,6 +990,10 @@ npm run test:watch
 - [x] Integration test suite — tenant, timeline, project (create, list, get, delete, lifecycle, mixed cluster)
 - [x] Branch API — `sdk.projects.createBranch()`, `listBranches()`, `getBranch()`, `deleteBranch()`
 - [x] Branch integration tests — create, list, get, delete, lifecycle, safety (root protection, isolation)
+- [x] Node API foundation — `sdk.nodes.list()`, `sdk.nodes.get(id)` (read-only; register/drain/fill/delete deferred)
+- [x] Node administration — `sdk.nodes.register()`, `sdk.nodes.configure()` (drain/fill/delete deferred)
+- [x] Node scheduling helpers — `sdk.nodes.drain()`, `cancelDrain()`, `fill()`, `cancelFill()` (convenience wrappers over configure)
+- [x] Node deletion — `sdk.nodes.delete()`, `sdk.nodes.cancelDelete()` (async; `PUT/DELETE /control/v1/node/:id/delete`)
 - [ ] `PageserverClient` + `PageserverService`
 - [ ] `MinioClient` + object storage operations
 - [ ] `PostgresClient` + database operations
