@@ -4,6 +4,7 @@ import { TenantService } from "./services/tenant.service.js";
 import { TimelineService } from "./services/timeline.service.js";
 import { ProjectService } from "./services/project.service.js";
 import { NodeService } from "./services/node.service.js";
+import { EndpointService } from "./services/endpoint.service.js";
 import { createHttpClient } from "./utils/http.js";
 
 // ---------------------------------------------------------------------------
@@ -128,6 +129,19 @@ function buildStorageControllerClient(): StorageControllerClient {
  *   // Nodes (cancel an in-progress deletion — DELETE /control/v1/node/:id/delete)
  *   await sdk.nodes.cancelDelete(1);
  *
+ *   // Compute Endpoints (status of a specific running compute_ctl instance)
+ *   const conn = { computeUrl: "http://localhost:3080", authToken: "..." };
+ *   const status = await sdk.compute.getStatus(conn);
+ *   // status.status, status.tenant, status.timeline, status.last_active
+ *
+ *   // Compute Endpoints (apply a new spec to a running compute)
+ *   await sdk.compute.configure(conn, { spec: { ... }, compute_ctl_config: {} });
+ *
+ *   // Compute Endpoints (terminate a compute — Admin JWT required)
+ *   const result = await sdk.compute.terminate(conn);          // fast (default)
+ *   const result = await sdk.compute.terminate(conn, "immediate");
+ *   // result.lsn — WAL flush LSN at termination time
+ *
  * Extension point: adding a new Neon component follows three steps:
  *   1. Create `src/clients/<name>.client.ts` + a `build<Name>Client()` builder.
  *   2. Create `src/services/<name>.service.ts`.
@@ -146,6 +160,15 @@ export class NeonSDK {
   /** Node operations: list(), get(nodeId), register(r), configure(nodeId,r), drain(nodeId), cancelDrain(nodeId), fill(nodeId), cancelFill(nodeId), delete(nodeId,opts), cancelDelete(nodeId) */
   readonly nodes: NodeService;
 
+  /**
+   * Compute Endpoint operations: getStatus(conn), configure(conn,req), terminate(conn,mode?)
+   *
+   * NOTE: These operations connect directly to a specific running compute_ctl instance
+   * (not the Storage Controller). Supply the compute's HTTP address in `conn.computeUrl`.
+   * There is no cluster-level endpoint list — each compute is addressed individually.
+   */
+  readonly compute: EndpointService;
+
   constructor() {
     const storageController = buildStorageControllerClient();
 
@@ -153,6 +176,7 @@ export class NeonSDK {
     this.timelines = new TimelineService(storageController);
     this.projects = new ProjectService(this.tenants, this.timelines);
     this.nodes = new NodeService(storageController);
+    this.compute = new EndpointService();
   }
 }
 
@@ -177,12 +201,15 @@ export { createHttpClient } from "./utils/http.js";
 
 // Clients
 export { StorageControllerClient } from "./clients/storage-controller.client.js";
+export { ComputeCtlClient } from "./clients/compute-ctl.client.js";
 
 // Services
 export { TenantService } from "./services/tenant.service.js";
 export { TimelineService } from "./services/timeline.service.js";
 export { ProjectService } from "./services/project.service.js";
 export { NodeService } from "./services/node.service.js";
+export { EndpointService } from "./services/endpoint.service.js";
+export type { EndpointConnection } from "./services/endpoint.service.js";
 export type {
   ProjectCreateResult,
   ProjectSummary,
@@ -248,3 +275,34 @@ export type {
   NodeConfigureRequest,
   NodeDescribeResponse,
 } from "./types/node.js";
+
+// Compute Endpoint (compute_ctl) types
+export type {
+  ComputeStatus,
+  TerminateMode,
+  ComputeStatusResponse,
+  TerminateResponse,
+  ComputeAudit,
+  ComputeMode,
+  ComputeFeature,
+  ComputeGenericOption,
+  ComputeGenericOptions,
+  ComputeRole,
+  ComputeDatabase,
+  ComputeDeltaOperation,
+  ComputeCluster,
+  PageserverProtocol,
+  PageserverShardConnectionInfo,
+  PageserverShardInfo,
+  PageserverConnectionInfo,
+  ComputeExtensionData,
+  ComputeRemoteExtSpec,
+  ComputeJwksSettings,
+  ComputeLocalProxySpec,
+  ComputePgTlsSettings,
+  ComputeDatabricksSettings,
+  ComputeTlsConfig,
+  ComputeCtlConfig,
+  ComputeSpec,
+  ComputeConfigurationRequest,
+} from "./types/endpoint.js";
