@@ -177,6 +177,9 @@ The Storage Controller exposes two HTTP surfaces on the same port:
 | `sdk.nodes.configure(id,r)` | `PUT /control/v1/node/:node_id/config` | admin | Update availability / scheduling |
 | `sdk.nodes.delete(id,opts)` | `PUT /control/v1/node/:node_id/delete[?force]` | admin | Start async node deletion |
 | `sdk.nodes.cancelDelete(id)` | `DELETE /control/v1/node/:node_id/delete` | infra | Cancel in-progress deletion |
+| `sdk.compute.getStatus(conn)` | `GET /status` | compute_ctl | Per-instance runtime status |
+| `sdk.compute.configure(conn,r)` | `POST /configure` | compute_ctl | Push spec; synchronous |
+| `sdk.compute.terminate(conn,m?)` | `POST /terminate[?mode]` | compute_ctl (Admin JWT) | Terminate compute |
 
 ---
 
@@ -734,6 +737,131 @@ Each helper is exactly equivalent to the corresponding `configure()` call:
 
 ---
 
+### Compute Endpoints
+
+> **Source verification note:** There is no Compute Endpoint CRUD API on the Neon Storage Controller. The investigation of `storage_controller/src/http.rs` and `service.rs` confirmed zero endpoint-related routes. Compute endpoint lifecycle is managed by `neon_local` (local dev, filesystem + subprocess) and the Neon Cloud Control Plane (production). Each running compute instance exposes a per-instance HTTP API via `compute_ctl`. This SDK wraps that per-instance API through `sdk.compute`.
+
+#### What is a Compute Endpoint?
+
+A **Compute Endpoint** is a running `compute_ctl` process that manages a PostgreSQL instance. Each endpoint is attached to exactly one Neon Tenant + Timeline (Branch). The relationship is:
+
+```
+Project (Tenant)
+  └── Timeline / Branch
+        └── Compute Endpoint  (compute_ctl process)
+              └── PostgreSQL server
+```
+
+In a running Neon cluster, compute endpoints are created and destroyed by the Control Plane (or `neon_local` in dev). The Control Plane knows each compute's HTTP address and communicates with it via `POST /configure`.
+
+#### Compute Endpoint Architecture
+
+```
+sdk.compute.*
+  └── EndpointService
+        └── ComputeCtlClient
+              └── HTTP → compute_ctl external HTTP server
+                          GET  /status
+                          POST /configure
+                          POST /terminate[?mode=...]
+```
+
+Each `sdk.compute.*` call targets a **specific running compute** identified by its `computeUrl`. There is no cluster-level list endpoint — the SDK does not know about all computes in the cluster, only the one you point it at.
+
+#### Compute Status State Machine
+
+```
+empty
+  │  POST /configure
+  ▼
+configuration_pending → init → running ◄──── POST /configure (reconfigure)
+                                   │
+                                   ├── POST /terminate?mode=fast
+                                   │         ↓ termination_pending_fast
+                                   │
+                                   └── POST /terminate?mode=immediate
+                                             ↓ termination_pending_immediate
+                                                       ↓ terminated
+
+any state  ──(error)──►  failed
+```
+
+#### getStatus
+
+```typescript
+const sdk = new NeonSDK();
+
+// Connection to a specific compute_ctl instance
+const conn = {
+  computeUrl: "http://localhost:3080",   // compute_ctl external HTTP address
+  authToken:  "eyJ...",                  // Bearer JWT (omit if unauthenticated)
+};
+
+// GET /status → ComputeStatusResponse
+const status = await sdk.compute.getStatus(conn);
+
+// status.status      — ComputeStatus: "running" | "empty" | "failed" | ...
+// status.tenant      — tenant ID this compute is attached to (null if empty)
+// status.timeline    — timeline ID this compute is attached to (null if empty)
+// status.start_time  — ISO-8601 timestamp when compute_ctl started
+// status.last_active — ISO-8601 timestamp of last activity (for autosuspend)
+// status.error       — error message if status is "failed"
+
+console.log(status.status);       // "running"
+console.log(status.tenant);       // "abc123..."
+console.log(status.timeline);     // "def456..."
+```
+
+#### configure
+
+```typescript
+// POST /configure → ComputeStatusResponse
+// Synchronous — blocks until PostgreSQL reaches Running state (2–30 s typical).
+// Precondition: compute must be in "empty" or "running" state.
+
+const result = await sdk.compute.configure(conn, {
+  spec: {
+    format_version: 1.0,
+    tenant_id:      "abc123...",
+    timeline_id:    "def456...",
+    endpoint_id:    "ep-my-endpoint",   // optional — used as a PostgreSQL GUC
+    mode:           "Primary",          // "Primary" | "Replica" | "Static"
+    cluster: {
+      // Optional: postgresql.conf settings
+      postgresql_conf: "max_connections=100\n",
+      // Optional: override specific GUCs
+      settings: { "work_mem": "64MB" },
+    },
+    safekeeper_connstrings: [           // required for Primary mode
+      "postgresql://user@sk1:5454/tenant/timeline",
+    ],
+    skip_pg_catalog_updates: true,      // faster startup when waking idle compute
+  },
+  compute_ctl_config: {},               // retain current JWKS/TLS when reconfiguring
+});
+
+console.log(result.status);  // "running"
+```
+
+#### terminate
+
+```typescript
+// POST /terminate[?mode=fast|immediate] → TerminateResponse
+// Auth: requires Admin-scoped JWT token.
+
+// Fast (default) — waits up to 30 s; flushes WAL and returns the LSN
+const result = await sdk.compute.terminate(conn);
+console.log(result.lsn);  // "0/1579D58" — WAL flush LSN
+
+// Immediate — returns immediately; no WAL flush
+const fast = await sdk.compute.terminate(conn, "immediate");
+console.log(fast.lsn);    // null
+```
+
+> **No list/create/delete operations:** The Storage Controller does not expose compute endpoint CRUD. `sdk.compute` only wraps the three per-instance runtime operations that `compute_ctl` exposes to the control plane. Creating a new endpoint requires either `neon_local` (local dev) or the Neon Cloud Control Plane (production). Those operations are out of scope for this SDK layer.
+
+---
+
 ## Repository Structure
 
 ```
@@ -742,16 +870,19 @@ neon-platform-sdk/
 │   ├── index.ts                              NeonSDK entry point + re-exports
 │   ├── config.ts                             Environment variable validation
 │   ├── clients/
-│   │   └── storage-controller.client.ts      HTTP transport — URL construction, error wrapping
+│   │   ├── storage-controller.client.ts      HTTP transport — URL construction, error wrapping
+│   │   └── compute-ctl.client.ts             HTTP transport for compute_ctl per-instance API
 │   ├── services/
 │   │   ├── tenant.service.ts                 Tenant CRUD (list, get, describe, create, delete)
 │   │   ├── timeline.service.ts               Timeline CRUD (list, get, create, delete)
 │   │   ├── project.service.ts                Project = Tenant + Bootstrap Timeline; Branch management
-│   │   └── node.service.ts                   Node operations (list, get, register, configure, drain/fill helpers, delete, cancelDelete)
+│   │   ├── node.service.ts                   Node operations (list, get, register, configure, drain/fill helpers, delete, cancelDelete)
+│   │   └── endpoint.service.ts               Compute Endpoint per-instance operations (getStatus, configure, terminate)
 │   ├── types/
 │   │   ├── tenant.ts                         Tenant wire-format types (mirrors Rust models)
 │   │   ├── timeline.ts                       Timeline wire-format types (mirrors Rust models)
-│   │   └── node.ts                           Node wire-format types (NodeDescribeResponse, NodeSchedulingPolicy incl. Deleting, etc.)
+│   │   ├── node.ts                           Node wire-format types (NodeDescribeResponse, NodeSchedulingPolicy incl. Deleting, etc.)
+│   │   └── endpoint.ts                       Compute Endpoint types (ComputeStatus, ComputeSpec, ConfigurationRequest, etc.)
 │   ├── errors/
 │   │   └── index.ts                          SdkError → ApiError → NotFoundError etc.
 │   ├── utils/
@@ -774,7 +905,8 @@ neon-platform-sdk/
 │   │   ├── tenant-helper.ts                  getFirstTenant, createTemporaryTenant, etc.
 │   │   ├── timeline-helper.ts                getFirstTimeline, createTemporaryTimeline, etc.
 │   │   ├── branch-helper.ts                  getFirstBranch, createTemporaryBranch, etc.
-│   │   └── node-helper.ts                    resolveNodeId, waitForNodeDeletion, waitForNodeDeletionWithSdk
+│   │   ├── node-helper.ts                    resolveNodeId, waitForNodeDeletion, waitForNodeDeletionWithSdk
+│   │   └── compute-helper.ts                 resolveComputeConnection, waitForRunning
 │   ├── tenant/
 │   │   ├── list.ts                           sdk.tenants.list()
 │   │   ├── get.ts                            sdk.tenants.get()
@@ -811,6 +943,11 @@ neon-platform-sdk/
 │       ├── delete.ts                         sdk.nodes.delete() — start async deletion, poll until gone
 │       ├── cancel-delete.ts                  sdk.nodes.cancelDelete() — cancel in-progress deletion
 │       └── delete-lifecycle.ts               Full async deletion workflow: start → verify Deleting → poll → confirm gone
+└── endpoint/
+        ├── get.ts                            sdk.compute.getStatus() — NEON_COMPUTE_URL required
+        ├── configure.ts                      sdk.compute.configure() — NEON_COMPUTE_URL + NEON_TENANT_ID + NEON_TIMELINE_ID
+        ├── terminate.ts                      sdk.compute.terminate() — NEON_COMPUTE_URL + NEON_COMPUTE_TOKEN (Admin)
+        └── lifecycle.ts                      Full compute lifecycle: status → configure → running → terminate
 ├── .env.example                              Required environment variables
 ├── vitest.config.ts                          Vitest configuration (integration tests)
 ├── tsconfig.json
@@ -927,6 +1064,27 @@ NEON_NODE_ID=<id> npx tsx playground/node/cancel-delete.ts
 # Full deletion lifecycle: start → verify Deleting → poll → confirm gone
 NEON_NODE_ID=<id> npx tsx playground/node/delete-lifecycle.ts
 NEON_NODE_ID=<id> NEON_FORCE_DELETE=true npx tsx playground/node/delete-lifecycle.ts
+
+# Compute Endpoint operations (connect to a specific running compute_ctl instance)
+# NEON_COMPUTE_URL is required for all endpoint scripts
+NEON_COMPUTE_URL=http://localhost:3080 npx tsx playground/endpoint/get.ts
+NEON_COMPUTE_URL=http://localhost:3080 NEON_COMPUTE_TOKEN=<jwt> npx tsx playground/endpoint/get.ts
+
+# Configure a compute with a new spec
+NEON_COMPUTE_URL=http://localhost:3080 NEON_COMPUTE_TOKEN=<jwt> \
+  NEON_TENANT_ID=<id> NEON_TIMELINE_ID=<id> \
+  npx tsx playground/endpoint/configure.ts
+
+# Terminate a compute (requires Admin-scoped JWT)
+NEON_COMPUTE_URL=http://localhost:3080 NEON_COMPUTE_TOKEN=<admin-jwt> \
+  npx tsx playground/endpoint/terminate.ts
+NEON_COMPUTE_URL=http://localhost:3080 NEON_COMPUTE_TOKEN=<admin-jwt> \
+  NEON_TERMINATE_MODE=immediate npx tsx playground/endpoint/terminate.ts
+
+# Full lifecycle: status → configure (optional) → terminate
+NEON_COMPUTE_URL=http://localhost:3080 NEON_COMPUTE_TOKEN=<admin-jwt> \
+  NEON_TENANT_ID=<id> NEON_TIMELINE_ID=<id> \
+  npx tsx playground/endpoint/lifecycle.ts
 ```
 
 ### Environment variable overrides
@@ -953,6 +1111,10 @@ These are optional debugging aids — no source editing needed for normal use.
 | `NEON_AVAILABILITY` | New availability state for node configure: `Active` \| `WarmingUp` \| `Offline` |
 | `NEON_SCHEDULING` | New scheduling policy for node configure: `Active` \| `Filling` \| `Pause` \| `Draining` |
 | `NEON_FORCE_DELETE` | Set to `true` to pass `force=true` to node deletion (skips waiting for observed locations) |
+| `NEON_COMPUTE_URL` | Base URL of a specific running compute_ctl HTTP server (e.g. `http://localhost:3080`) |
+| `NEON_COMPUTE_TOKEN` | Bearer JWT token for compute_ctl authentication (Admin scope required for terminate) |
+| `NEON_COMPUTE_SPEC_FILE` | Path to a JSON file containing a full ComputeSpec (overrides NEON_TENANT_ID/NEON_TIMELINE_ID) |
+| `NEON_TERMINATE_MODE` | Termination mode for endpoint scripts: `fast` (default) \| `immediate` |
 
 Auto-discovery uses `getFirstTenantWithTimelines()`, which probes all tenants concurrently via `Promise.all` and returns the first one that owns at least one timeline. This correctly handles clusters where the first tenant has no timelines.
 
@@ -994,6 +1156,7 @@ npm run test:watch
 - [x] Node administration — `sdk.nodes.register()`, `sdk.nodes.configure()` (drain/fill/delete deferred)
 - [x] Node scheduling helpers — `sdk.nodes.drain()`, `cancelDrain()`, `fill()`, `cancelFill()` (convenience wrappers over configure)
 - [x] Node deletion — `sdk.nodes.delete()`, `sdk.nodes.cancelDelete()` (async; `PUT/DELETE /control/v1/node/:id/delete`)
+- [x] Compute Endpoint API — `sdk.compute.getStatus()`, `configure()`, `terminate()` (per-instance compute_ctl runtime API)
 - [ ] `PageserverClient` + `PageserverService`
 - [ ] `MinioClient` + object storage operations
 - [ ] `PostgresClient` + database operations
