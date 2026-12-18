@@ -1,6 +1,6 @@
 # Neon Platform SDK
 
-**Live site:** https://siddhubn.github.io/xeon-platform-sdk/
+**More Clarity at :** https://siddhubn.github.io/xeon-platform-sdk/
 
 A strongly typed TypeScript SDK for interacting with a **self-hosted Neon Database Platform**.
 
