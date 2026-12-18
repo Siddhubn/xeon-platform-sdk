@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Neon Platform SDK — Typed client for a self-hosted Neon platform</title>
+  <meta name="description" content="TypeScript SDK that talks to a self-hosted Neon Storage Controller and per-instance compute_ctl for tenants, timelines, projects, nodes, and compute endpoints.">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0b0b0b">
+  <link rel="canonical" href="https://siddhubn.github.io/xeon-platform-sdk/">
+  <meta property="og:title" content="Neon Platform SDK">
+  <meta property="og:description" content="TypeScript SDK that talks to a self-hosted Neon Storage Controller and per-instance compute_ctl for tenants, timelines, projects, nodes, and compute endpoints.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://siddhubn.github.io/xeon-platform-sdk/">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&amp;family=Space+Grotesk:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip-link" href="#content">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="#content">Neon Platform SDK</a>
+      <nav class="site-nav" aria-label="Sections">
+        <ul>
+          <li><a href="#what">What it is</a></li>
+          <li><a href="#used">Where it's used</a></li>
+          <li><a href="#run">Run locally</a></li>
+          <li><a href="#stack">Tech stack</a></li>
+          <li><a href="#future">Future scope</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" aria-labelledby="content">
+      <div class="wrap hero-grid">
+        <div class="hero-copy">
+          <p class="kicker">TypeScript · Node.js</p>
+          <h1 id="content" tabindex="-1">Neon Platform SDK</h1>
+          <p class="tagline">Call a self-hosted Neon Storage Controller and compute_ctl from one typed <code>NeonSDK</code> entry point.</p>
+          <ul class="badges" aria-label="Technologies">
+            <li>TypeScript</li>
+            <li>Node.js ≥ 18</li>
+            <li>Axios</li>
+            <li>Vitest</li>
+            <li>dotenv</li>
+          </ul>
+          <div class="hero-actions">
+            <a class="btn btn-github" href="https://github.com/Siddhubn/xeon-platform-sdk">View on GitHub</a>
+          </div>
+        </div>
+        <aside class="hero-aside">
+          <svg class="mark" viewBox="0 0 160 160" fill="none" aria-hidden="true">
+            <rect x="22" y="28" width="116" height="104" stroke="#ffffff" stroke-width="3"/>
+            <path d="M22 52h116M52 28v104" stroke="#ffffff" stroke-width="3"/>
+            <rect x="66" y="66" width="58" height="48" stroke="#e10600" stroke-width="3"/>
+            <path d="M78 90h34M78 102h22" stroke="#e10600" stroke-width="3"/>
+          </svg>
+          <dl class="aside-facts">
+            <div>
+              <dt>Entry</dt>
+              <dd><code>NeonSDK</code> in <code>src/index.ts</code></dd>
+            </div>
+            <div>
+              <dt>Surfaces</dt>
+              <dd><code>/v1/</code> and <code>/control/v1/</code></dd>
+            </div>
+            <div>
+              <dt>HTTP</dt>
+              <dd>10 s timeout, 3 retries</dd>
+            </div>
+          </dl>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section" id="what" aria-labelledby="what-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="section-index">01</p>
+          <h2 id="what-heading">What it is</h2>
+        </div>
+        <div class="prose">
+          <p>This repository is the npm package <code>neon-platform-sdk</code> (GitHub name <code>xeon-platform-sdk</code>). It is an ESM TypeScript library for a self-hosted Neon database platform. You construct <code>new NeonSDK()</code> and work through <code>tenants</code>, <code>timelines</code>, <code>projects</code>, <code>nodes</code>, and <code>compute</code>.</p>
+          <p>Most calls go to the Storage Controller on <code>STORAGE_CONTROLLER_URL</code>. Tenant and timeline CRUD use the virtual pageserver surface under <code>/v1/</code> and the admin surface under <code>/control/v1/</code>. A Project is not a single HTTP resource — <code>ProjectService</code> builds it from tenant and timeline calls.</p>
+          <p>Compute methods talk to one running <code>compute_ctl</code> instance. You pass <code>computeUrl</code> (and an optional Bearer token) for each call. There is no cluster-wide endpoint list on the Storage Controller.</p>
+        </div>
+        <div class="card-grid">
+          <article class="card">
+            <h3>Tenants</h3>
+            <p><code>sdk.tenants</code> covers list, get, describe, create, and delete. List and describe use <code>/control/v1/tenant</code>. Get, create, and delete use <code>/v1/tenant</code>.</p>
+          </article>
+          <article class="card">
+            <h3>Timelines</h3>
+            <p><code>sdk.timelines</code> lists and creates through <code>/v1/tenant/:id/timeline</code>, describes across shards with <code>/control/v1/...</code>, and deletes with <code>DELETE /v1/...</code>.</p>
+          </article>
+          <article class="card">
+            <h3>Projects and branches</h3>
+            <p><code>sdk.projects</code> creates a tenant plus a bootstrap timeline, then lists, gets, and deletes that pair. Branch helpers create, list, get, and delete timelines that have an ancestor, and they keep the root bootstrap timeline out of branch lists.</p>
+          </article>
+          <article class="card">
+            <h3>Nodes</h3>
+            <p><code>sdk.nodes</code> lists and gets pageserver nodes, registers and configures them, and wraps drain, fill, and async delete helpers on top of the configure and delete routes.</p>
+          </article>
+          <article class="card">
+            <h3>Compute endpoints</h3>
+            <p><code>sdk.compute</code> calls <code>GET /status</code>, <code>POST /configure</code>, and <code>POST /terminate</code> on a specific compute. Auth is an optional Bearer JWT on the connection object.</p>
+          </article>
+          <article class="card">
+            <h3>Typed errors</h3>
+            <p>Failures raise <code>SdkError</code> subclasses: <code>ConfigurationError</code> at startup, then <code>ApiError</code>, <code>NotFoundError</code>, and <code>UnauthorizedError</code> for HTTP results.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="used" aria-labelledby="used-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="section-index">02</p>
+          <h2 id="used-heading">Where it's used</h2>
+        </div>
+        <div class="prose">
+          <p>You use this from Node.js against your own Neon-style cluster. It is a library, not a hosted control plane. The <code>playground/</code> scripts and Vitest suites are the in-repo ways to exercise it.</p>
+        </div>
+        <div class="split-grid">
+          <article class="card">
+            <h3>App or service code</h3>
+            <p>Import <code>NeonSDK</code> from <code>neon-platform-sdk</code>, set the required env vars, and call project, tenant, timeline, node, or compute methods from your process.</p>
+          </article>
+          <article class="card">
+            <h3>Playground scripts</h3>
+            <p>Run files under <code>playground/</code> with <code>npx tsx</code>. Read-only smoke lives at <code>playground/smoke.ts</code>. <code>npm run dev</code> runs <code>tsx playground/test.ts</code>, which imports that smoke script.</p>
+          </article>
+          <article class="card">
+            <h3>Cluster tests</h3>
+            <p><code>tests/*.test.ts</code> create real tenants and timelines on a live cluster. <code>tests/integration/</code> targets a live <code>compute_ctl</code> and needs <code>vitest.integration.config.ts</code>.</p>
+          </article>
+          <article class="card">
+            <h3>Type-only checks</h3>
+            <p><code>tests/endpoint-types.test.ts</code> checks compute wire types against JSON fixtures under <code>tests/fixtures/</code> without calling a server.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="run" aria-labelledby="run-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="section-index">03</p>
+          <h2 id="run-heading">Run it locally</h2>
+        </div>
+        <div class="prose">
+          <h3>Prerequisites</h3>
+          <ul class="plain-list">
+            <li>Node.js 18 or newer (<code>package.json</code> engines field).</li>
+            <li>A reachable Storage Controller for anything that constructs <code>NeonSDK</code> and hits the network.</li>
+            <li>A running <code>compute_ctl</code> only if you use <code>sdk.compute</code> or the compute playground and integration tests.</li>
+          </ul>
+        </div>
+
+        <div class="copyable">
+          <div class="code-bar">
+            <p class="block-label">Clone and install</p>
+            <div class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-install" aria-label="Copy install commands">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <span class="tip" role="status"></span>
+            </div>
+          </div>
+          <pre tabindex="0"><code id="cmd-install">git clone https://github.com/Siddhubn/xeon-platform-sdk.git
+cd xeon-platform-sdk
+npm install</code></pre>
+        </div>
+        <p><code>npm install</code> runs the <code>prepare</code> script, which builds <code>dist/</code> with <code>tsc</code>.</p>
+
+        <div class="copyable">
+          <div class="code-bar">
+            <p class="block-label">Environment file</p>
+            <div class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-env" aria-label="Copy env setup command">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <span class="tip" role="status"></span>
+            </div>
+          </div>
+          <pre tabindex="0"><code id="cmd-env">cp .env.example .env</code></pre>
+        </div>
+
+        <h3>Environment variables</h3>
+        <p><code>src/config.ts</code> loads <code>.env</code> through <code>dotenv/config</code> and requires every name below. Names only, no values. Missing or malformed values throw <code>ConfigurationError</code> before any network call.</p>
+        <dl class="env-list">
+          <div>
+            <dt>STORAGE_CONTROLLER_URL</dt>
+            <dd>Base URL for <code>StorageControllerClient</code>. This is the URL the SDK actually uses for tenant, timeline, project, and node HTTP calls.</dd>
+          </div>
+          <div>
+            <dt>PAGESERVER_URL</dt>
+            <dd>Required by config validation. Comment in <code>src/config.ts</code> says it is for a future <code>PageserverClient</code>. Nothing reads it after load today.</dd>
+          </div>
+          <div>
+            <dt>ENDPOINT_STORAGE_URL</dt>
+            <dd>Required by config validation. Comment says it is for a future <code>EndpointStorageClient</code>. Nothing reads it after load today.</dd>
+          </div>
+          <div>
+            <dt>POSTGRES_HOST</dt>
+            <dd>Required string for the frozen <code>postgres</code> config object.</dd>
+          </div>
+          <div>
+            <dt>POSTGRES_PORT</dt>
+            <dd>Required positive integer.</dd>
+          </div>
+          <div>
+            <dt>POSTGRES_USER</dt>
+            <dd>Required string.</dd>
+          </div>
+          <div>
+            <dt>POSTGRES_PASSWORD</dt>
+            <dd>Required string.</dd>
+          </div>
+          <div>
+            <dt>POSTGRES_DATABASE</dt>
+            <dd>Required string.</dd>
+          </div>
+          <div>
+            <dt>MINIO_ENDPOINT</dt>
+            <dd>Required string for the frozen <code>minio</code> config object.</dd>
+          </div>
+          <div>
+            <dt>MINIO_PORT</dt>
+            <dd>Required positive integer.</dd>
+          </div>
+          <div>
+            <dt>MINIO_ACCESS_KEY</dt>
+            <dd>Required string.</dd>
+          </div>
+          <div>
+            <dt>MINIO_SECRET_KEY</dt>
+            <dd>Required string.</dd>
+          </div>
+          <div>
+            <dt>MINIO_BUCKET</dt>
+            <dd>Required string.</dd>
+          </div>
+          <div>
+            <dt>MINIO_SSL</dt>
+            <dd>Required <code>true</code> or <code>false</code>.</dd>
+          </div>
+        </dl>
+        <p>Postgres and MinIO values are validated and exported on <code>config</code>, but no client in <code>src/</code> reads them yet. Playground and compute integration scripts also accept optional overrides such as <code>NEON_TENANT_ID</code>, <code>NEON_COMPUTE_URL</code>, and <code>NEON_COMPUTE_TOKEN</code>; those are listed in the README playground guide.</p>
+
+        <div class="copyable">
+          <div class="code-bar">
+            <p class="block-label">Type-check and build</p>
+            <div class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-build" aria-label="Copy build commands">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <span class="tip" role="status"></span>
+            </div>
+          </div>
+          <pre tabindex="0"><code id="cmd-build">npm run typecheck
+npm run build</code></pre>
+        </div>
+
+        <div class="copyable">
+          <div class="code-bar">
+            <p class="block-label">Playground smoke test</p>
+            <div class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-dev" aria-label="Copy playground command">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <span class="tip" role="status"></span>
+            </div>
+          </div>
+          <pre tabindex="0"><code id="cmd-dev">npm run dev</code></pre>
+        </div>
+        <p>That runs <code>tsx playground/test.ts</code>. You can also call a script directly, for example <code>npx tsx playground/smoke.ts</code> or <code>npx tsx playground/tenant/list.ts</code>.</p>
+
+        <div class="copyable">
+          <div class="code-bar">
+            <p class="block-label">Default Vitest suite</p>
+            <div class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-test" aria-label="Copy test command">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <span class="tip" role="status"></span>
+            </div>
+          </div>
+          <pre tabindex="0"><code id="cmd-test">npm test</code></pre>
+        </div>
+        <p><code>vitest.config.ts</code> includes <code>tests/*.test.ts</code> only. Most of those files hit a live cluster. The compute_ctl suite is separate:</p>
+
+        <div class="copyable">
+          <div class="code-bar">
+            <p class="block-label">Compute integration tests</p>
+            <div class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-integration" aria-label="Copy integration test command">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <span class="tip" role="status"></span>
+            </div>
+          </div>
+          <pre tabindex="0"><code id="cmd-integration">npx vitest run --config vitest.integration.config.ts</code></pre>
+        </div>
+        <p>That config needs <code>NEON_COMPUTE_URL</code> and <code>NEON_COMPUTE_TOKEN</code>. Files run in name order <code>01</code> → <code>02</code> → <code>03</code>; the last one terminates the compute.</p>
+
+        <div class="copyable">
+          <div class="code-bar">
+            <p class="block-label">Quick start in code</p>
+            <div class="copy">
+            <button type="button" class="copy-button" command="--copy" commandfor="cmd-usage" aria-label="Copy usage sample">
+              <svg class="icon icon-copy" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon icon-check" aria-hidden="true"><use href="#i-check"></use></svg>
+            </button>
+            <span class="tip" role="status"></span>
+            </div>
+          </div>
+          <pre tabindex="0"><code id="cmd-usage">import { NeonSDK } from "neon-platform-sdk";
+
+const sdk = new NeonSDK();
+const project = await sdk.projects.create();
+console.log(project.tenantId, project.timelineId);</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="stack" aria-labelledby="stack-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="section-index">04</p>
+          <h2 id="stack-heading">Tech stack</h2>
+        </div>
+        <ul class="stack">
+          <li>
+            <strong>TypeScript</strong>
+            <p>Strict ESM with <code>module</code> and <code>moduleResolution</code> set to <code>NodeNext</code> in <code>tsconfig.json</code>. Source under <code>src/</code> emits to <code>dist/</code>.</p>
+          </li>
+          <li>
+            <strong>Node.js</strong>
+            <p>Engines require <code>&gt;=18.0.0</code>. Runtime uses <code>node:http</code> and <code>node:https</code> keep-alive agents in <code>src/utils/http.ts</code>.</p>
+          </li>
+          <li>
+            <strong>Axios and axios-retry</strong>
+            <p><code>createHttpClient</code> sets a 10 second timeout and up to 3 retries with exponential backoff.</p>
+          </li>
+          <li>
+            <strong>dotenv</strong>
+            <p><code>src/config.ts</code> imports <code>dotenv/config</code> so a local <code>.env</code> is loaded when the module is evaluated.</p>
+          </li>
+          <li>
+            <strong>Vitest</strong>
+            <p>Default config in <code>vitest.config.ts</code>; compute_ctl suite in <code>vitest.integration.config.ts</code>.</p>
+          </li>
+          <li>
+            <strong>tsx</strong>
+            <p>Dev dependency used by <code>npm run dev</code> and the playground scripts.</p>
+          </li>
+          <li>
+            <strong>pg, minio, zod</strong>
+            <p>Listed as devDependencies. They are not imported by <code>src/</code> today.</p>
+          </li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="section" id="future" aria-labelledby="future-heading">
+      <div class="wrap">
+        <div class="section-head">
+          <p class="section-index">05</p>
+          <h2 id="future-heading">Future scope</h2>
+        </div>
+        <div class="prose">
+          <p>These next steps are already written into the code, comments, and README roadmap.</p>
+        </div>
+        <ol class="steps">
+          <li>Add <code>PageserverClient</code> and a pageserver service. <code>src/index.ts</code> and <code>src/config.ts</code> already reserve a builder and <code>PAGESERVER_URL</code>.</li>
+          <li>Add <code>MinioClient</code> and <code>PostgresClient</code>. The README roadmap lists both, and the MinIO and Postgres env vars are required even though no client reads them yet.</li>
+          <li>Add <code>EndpointStorageClient</code> for <code>ENDPOINT_STORAGE_URL</code>, which is validated today and unused after load.</li>
+          <li>Introduce an <code>IStorageControllerClient</code> interface for full dependency inversion, as listed in the README roadmap.</li>
+          <li>Add a mocked unit suite for <code>StorageControllerClient</code>. Current <code>tests/*.test.ts</code> files construct a real <code>NeonSDK</code> against a live cluster.</li>
+          <li>Replace the <code>lint</code> script placeholder (<code>echo 'Add eslint to enable linting'</code>) with a real linter, and point <code>package.json</code> <code>repository</code> / <code>homepage</code> away from the <code>your-org/neon-platform-sdk</code> placeholders.</li>
+        </ol>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>Built by <a href="https://github.com/Siddhubn">Siddharth B N</a></p>
+    </div>
+  </footer>
+
+  <svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true">
+    <symbol id="i-copy" viewBox="0 0 24 24">
+      <rect x="8" y="8" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.75"></rect>
+      <path d="M16 8V5H4v12h3" fill="none" stroke="currentColor" stroke-width="1.75"></path>
+    </symbol>
+    <symbol id="i-check" viewBox="0 0 24 24">
+      <path d="M5 12.5 10 17.5 19 7.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"></path>
+    </symbol>
+  </svg>
+  <script src="script.js"></script>
+</body>
+</html>

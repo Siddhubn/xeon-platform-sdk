@@ -1,5 +1,7 @@
 # Neon Platform SDK
 
+**Live site:** https://siddhubn.github.io/xeon-platform-sdk/
+
 A strongly typed TypeScript SDK for interacting with a **self-hosted Neon Database Platform**.
 
 The SDK wraps the Neon Storage Controller API, exposing Tenant CRUD, Timeline CRUD, and a high-level Project API — all from a single, layered entry point with full TypeScript types mirrored from the Neon Rust source.
